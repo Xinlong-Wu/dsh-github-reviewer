@@ -368,7 +368,7 @@ describe('AgentRunner agent lifecycle', () => {
 })
 
 describe('AgentRunner setup world', () => {
-  it('registers a complete system-prompt section and the four guarded tools', async () => {
+  it('registers the complete system prompt, guarded GitHub tools and local controls', async () => {
     const world = makeWorld()
     const { runner } = makeRunner(world)
     const signal = new AbortController().signal
@@ -384,6 +384,8 @@ describe('AgentRunner setup world', () => {
       'mcp_github_get_file_contents',
       'mcp_github_pull_request_review_write',
       'mcp_github_add_comment_to_pending_review',
+      'skip_review',
+      'reply_review_thread',
     ])
     await runner.dispose()
   })

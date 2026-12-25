@@ -124,6 +124,55 @@ class ScriptedAdapter extends LlmAdapter {
 }
 
 describe('AgentRunner against the real harness agent loop', () => {
+  it('registers local tools before the first turn and binds decisions to each review, never chat', async () => {
+    const { ctx, runner, call, dispose } = await composeSpine()
+    const seen: GenerateOptions[] = []
+    const tool = (id: string, name: string, args: object) => () => [
+      ...toolCallChunks(0, id, name, JSON.stringify(args)), ...finish('tool-calls'),
+    ]
+    const read = (id: string, method: string) => tool(id, 'mcp_github_pull_request_read', { owner: 'owner', repo: 'repo', pullNumber: 42, method })
+    const stop = () => [...textChunks(0, 'Done.'), ...finish('stop')]
+    const reply = vi.fn(async () => {})
+    const review = {
+      manual: false, resultLimit: 60000, assertHead: vi.fn(async () => {}), reply,
+      discussion: { comments: [], reviews: [], threads: [] },
+    }
+    const signal = new AbortController().signal
+    const instructions = { text: 'Review the changes.', source: 'test' }
+    try {
+      ctx.llm.registerAdapter(['deepseek'], new ScriptedAdapter([
+        read('diff-1', 'get_diff'), tool('skip', 'skip_review', { scope: 'current', reason: 'No new issues' }), stop,
+        read('diff-2', 'get_files'), read('threads', 'get_review_comments'),
+        tool('reply', 'reply_review_thread', { threadId: 'T1', body: 'New evidence' }), stop,
+        tool('chat-skip', 'skip_review', { scope: 'pr', reason: 'stop' }),
+        tool('chat-reply', 'reply_review_thread', { threadId: 'T1', body: 'extra' }), stop,
+      ], options => seen.push(options)))
+      const first = await runner.driveReview(pr, instructions, signal, review)
+      expect(seen[0].tools?.map(t => t.name)).toEqual(expect.arrayContaining(['skip_review', 'reply_review_thread']))
+      expect(first.skipped).toEqual({ scope: 'current', reason: 'No new issues' })
+      expect(review.assertHead).toHaveBeenCalledOnce()
+      const second = await runner.driveReview(pr, instructions, signal, {
+        ...review, manual: true,
+        discussion: { comments: [], reviews: [], threads: [{
+          id: 'T1', rootCommentId: 17, path: 'a.ts', line: 4, isResolved: false, isOutdated: false,
+          comments: [{ id: 17, author: 'alice', body: 'Prior discussion' }],
+        }] },
+      })
+      expect(second).toMatchObject({ submitted: false, replies: 1 })
+      expect(second.skipped).toBeUndefined()
+      expect(reply).toHaveBeenCalledWith('T1', 'New evidence', expect.any(AbortSignal))
+      const [session] = ctx.sessions.list()
+      const start = session.seq
+      await runner.driveChat(pr, 'What changed?', signal)
+      const results = (await session.readEvents(start)).filter(event => event.type === 'tool/result')
+      expect(results.map(event => event.data.message.isError)).toEqual([true, true])
+      expect(reply).toHaveBeenCalledOnce()
+      expect(call.mock.calls.map(([remote, args]) => [remote, args.method])).toEqual([
+        ['pull_request_read', 'get_diff'], ['pull_request_read', 'get_files'],
+      ])
+    } finally { await dispose() }
+  })
+
   it('drives a full review turn: complete system prompt, guarded tool, session log, submitted state', async () => {
     const { ctx, runner, call, dispose } = await composeSpine()
     try {
@@ -163,14 +212,15 @@ describe('AgentRunner against the real harness agent loop', () => {
       // The review user prompt was the turn's user message.
       expect(seen[0].messages.some(message => message.role === 'user'
         && message.content.some(block => block.type === 'text' && block.text.includes('<pull_request>')))).toBe(true)
-      // The model-visible tool set is the closed review world: only the four
-      // scoped GitHub tools, never global tools.
+      // The closed review world excludes all global tools.
       const requestTools = seen[0].tools?.map(tool => tool.name) ?? []
       expect(requestTools.sort()).toEqual([
         'mcp_github_add_comment_to_pending_review',
         'mcp_github_get_file_contents',
         'mcp_github_pull_request_read',
         'mcp_github_pull_request_review_write',
+        'reply_review_thread',
+        'skip_review',
       ])
       expect(requestTools).not.toContain('fake_global_tool')
       // The guarded write tool ran with validated arguments.

@@ -69,7 +69,7 @@ async function execute(definitions: ToolDefinition[], name: string, args: Record
 describe('buildGuardedToolDefinitions filtering', () => {
   it('wraps allowed tools with the mcp_github_ prefix', () => {
     const { definitions } = setup([tool('pull_request_read')])
-    expect(definitions).toHaveLength(1)
+    expect(definitions).toHaveLength(3)
     expect(definitions[0].name).toBe('mcp_github_pull_request_read')
   })
 
@@ -79,12 +79,12 @@ describe('buildGuardedToolDefinitions filtering', () => {
       tool('merge_pull_request'),
       tool('pull_request_read'),
     ])
-    expect(definitions.map(definition => definition.name)).toEqual(['mcp_github_pull_request_read'])
+    expect(definitions.map(definition => definition.name)).toEqual(['mcp_github_pull_request_read', 'skip_review', 'reply_review_thread'])
   })
 
   it('skips duplicate remote names', () => {
     const { definitions } = setup([tool('pull_request_read'), tool('pull_request_read')])
-    expect(definitions).toHaveLength(1)
+    expect(definitions.map(definition => definition.name)).toEqual(['mcp_github_pull_request_read', 'skip_review', 'reply_review_thread'])
   })
 
   it('declares the canonical output schema and a text renderer', () => {
@@ -97,7 +97,7 @@ describe('buildGuardedToolDefinitions filtering', () => {
 })
 
 describe('local review decisions', () => {
-  it('adds skip and thread reply tools only with review context and prevents repeated replies', async () => {
+  it('allows thread replies in a review context and prevents repeated replies', async () => {
     const replied: string[] = []
     const discussion: DiscussionSnapshot = { comments: [], reviews: [], threads: [{
       id: 'PRRT_1', rootCommentId: 9, path: 'a.ts', line: 4, isResolved: false, isOutdated: false,
@@ -153,9 +153,16 @@ describe('pull_request_read guard', () => {
     expect(calls).toHaveLength(0)
   })
 
-  it('does not add local review controls without a discussion context', () => {
-    const { definitions } = setup([tool('pull_request_read')])
-    expect(definitions.map(definition => definition.name)).not.toContain('skip_review')
+  it('rejects registered review controls without an active discussion context', async () => {
+    const { definitions, exec, calls } = setup([tool('pull_request_read')])
+    for (const name of ['skip_review', 'reply_review_thread']) {
+      await expect(execute(definitions, name, {}, exec)).rejects.toThrow('No active review context')
+    }
+    expect(calls).toHaveLength(0)
+  })
+
+  it('does not add local controls without the PR read capability', () => {
+    expect(setup([tool('merge_pull_request')]).definitions).toEqual([])
   })
 
   it('rejects calls targeting another PR', async () => {
