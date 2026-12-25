@@ -251,10 +251,8 @@ export class AgentRunner {
     const selection = await this.resolveModel()
     const agentOptions = { provider: selection.provider, model: selection.model }
     const setup = (agentCtx: Context): void => {
-      // The review world is a closed tool set, like LingoBridge's guarded-only
-      // handler: hide every global tool so the model can reach only the four
-      // scoped GitHub tools below (scoped registrations are unaffected by
-      // restrictions).
+      // Hide global tools. The scoped GitHub tools and local review controls
+      // enforce permissions against the current turn, not the setup phase.
       agentCtx.tools.restrict({ allow: [] })
       agentCtx.systemPrompt.section({
         name: 'github-reviewer',

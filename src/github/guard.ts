@@ -546,7 +546,7 @@ function localReviewTool(name: 'skip_review' | 'reply_review_thread', pr: PullRe
         const review = checkInspection(turn)
         const fields = args as Record<string, unknown>
         if (!fields || Object.keys(fields).length !== 2) throw new Error('Expected exactly two arguments')
-  if (skip) {
+        if (skip) {
           const { scope } = fields
           const reason = sanitizeReviewPromptText(stringArg(fields, 'reason').value).trim()
           if ((scope !== 'current' && scope !== 'pr') || !reason || reason.length > 500) throw new Error('Invalid scope or reason')
@@ -785,7 +785,9 @@ export function buildGuardedToolDefinitions(
     seen.add(remote)
     out.push(buildGuardedTool(tool, pr, slot, limits, logger))
   }
-  if (seen.has('pull_request_read') && slot.current?.review !== undefined) {
+  // Agent setup runs once, before the first turn (which may even be chat).
+  // Local tools check the active PR and review context on each invocation.
+  if (seen.has('pull_request_read')) {
     out.push(localReviewTool('skip_review', pr, slot, limits), localReviewTool('reply_review_thread', pr, slot, limits))
   }
   return out
