@@ -37,16 +37,16 @@
 
 多账户 = 再挂一行相同 `name` 的插件实例，各自独立轮询。默认实例无需显式配置即启用 Web 设置卡片，因为 `uiSettings` 默认为 `true`；额外账户继续由 composition 管理，并必须显式设置 `uiSettings: false`。
 
-Web 卡片标题为 **GitHub Reviewer**，默认折叠。它只覆盖 `repositories`、`pollIntervalMs`、工作区字段和 `review.*`：仓库使用可增删的“所有者（组织或用户）/仓库”可搜索 Combobox 行，添加与删除使用图标按钮。首次聚焦时，Host 使用当前配置的凭据和 `baseUrl` 分页读取可访问仓库：PAT 模式调用 `/user/repos`，GitHub App 模式调用 `/installation/repositories`；所有者候选从返回的仓库中派生，仓库候选按当前所有者过滤。Token、私钥和原始 API 响应不会发送到浏览器。两个字段始终允许自由输入；目录加载失败或值不在目录中只显示非阻塞提示，不影响保存。模型候选使用来自 Host `llm.models` 目录的 provider/model 双下拉行，并按从上到下的优先级拖拽排序（手柄聚焦后也可用上、下方向键移动）。认证、GitHub URL 与 MCP 进程配置仍由 `cordis.patch.yml` 管理。保存时只写 settings 用户覆盖层，不改写 profile；清除字段后重新继承 profile 值。保存成功表示“已持久化并请求异步重启 reviewer runtime”，不是整个 DSH 进程重启完成。
+点击左侧 **GitHub 评审器 → 设置** 可编辑 `repositories`、`pollIntervalMs` 与 `review.*`。工作目录和工作区标题由 Host 配置管理，保存表单时不会覆盖它们。聚焦仓库输入框时，Host 使用当前凭据读取仓库目录，PAT 对应 `/user/repos`，GitHub App 对应 `/installation/repositories`。目录加载失败时仍能手动输入 `owner/repo`。模型从 DSH 的模型目录中选择，按从上到下的顺序尝试；可拖动手柄，也可用上、下方向键调整顺序。
 
-`settings`、`workspaceRegistry` 与 Client UI 都通过可选注入挂载：缺少或稍后卸载任一依赖时，Host reviewer 仍继续工作；settings 卸载后会回退到 composition 配置并只重启内部 reviewer runtime。
+只有点击「保存」才通过 DSH 配置服务写入当前条目的覆盖值。清除覆盖后恢复继承值；并发写入冲突会保留草稿，不会静默覆盖别人的修改。认证、GitHub URL 和 MCP 配置仍由部署者管理。保存无需重启 DSH；后台评审器是否已采用新配置请以面板状态为准。
 
 ## 配置参考
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `name` | `default` | 账户标签，用于日志与游标记录键 |
-| `uiSettings` | `true` | 注册固定的 `github-reviewer` Web 设置命名空间；仅一个实例可开启，额外账户必须显式设置为 `false` |
+| `uiSettings` | `true` | 为主实例提供 WebUI 状态和仓库目录；额外账户请设置为 `false`，不参与主面板 |
 | `appId` | — | GitHub App ID（App 模式必填） |
 | `installationId` | — | 用于生成安装令牌的 GitHub App 安装 ID（App 模式必填） |
 | `privateKeyPath` | — | 用于签名 GitHub App JWT 的本地 PEM 私钥路径（App 模式必填） |
@@ -55,13 +55,14 @@ Web 卡片标题为 **GitHub Reviewer**，默认折叠。它只覆盖 `repositor
 | `webUrl` | `https://github.com` | GitHub web URL 及 MCP 的 `GITHUB_HOST` 值 |
 | `pollIntervalMs` | `120000` | PR 轮询间隔 |
 | `repositories` | `[]` | `owner/repo` 形式的仓库白名单；允许为空，空列表表示 reviewer 保持运行但不轮询任何仓库 |
-| `workspaceDir` | `$DSH_HOME/github-reviewer/<name>` | 评审/对话会话目录；挂载 `@deepseek-ai/dsh-workspace`（web profile 自带，其服务名为 `workspaceRegistry`）时注册为 harness 工作区，PR 会话归入该工作区而非“未分组” |
-| `workspaceTitle` | `GithubReviewer` | 上述工作区的显示标题 |
+| `showInWorkspace` | `false` | 默认从「GitHub 评审器 → 评审会话」打开新会话，不在工作区或未分组中列出。设为 `true` 后为新会话恢复普通工作区分组。不会改写历史会话的分类。 |
+| `workspaceDir` | `$DSH_HOME/github-reviewer/<name>` | 评审会话的工作目录，与是否注册工作区无关 |
+| `workspaceTitle` | `GithubReviewer` | 仅在启用 `showInWorkspace` 时用于新注册的工作区 |
 | `review.maxToolCalls` | `30` | 单次评审回合的工具调用预算；超限被守卫拒绝 |
 | `review.toolTimeoutMs` | `30000` | 单次工具调用超时 |
 | `review.toolResultLimit` | `60000` | 每次调用返回给模型的最大工具结果字符数 |
 | `review.timeoutMs` | `900000` | 单回合总截止时间；超时后取消 agent |
-| `review.defaultInstructions` | — | 仅当基础仓库缺少 `.github/review_instructions.md` 时使用的兜底指令 |
+| `review.defaultInstructions` | —（留空使用内置指令） | 基础仓库缺少 `.github/review_instructions.md` 时使用的自定义兜底指令；仓库文件优先，留空则使用内置评审指令 |
 | `review.commandAuthorAssociations` | `['OWNER','MEMBER','COLLABORATOR']` | 允许触发 `/review`、`/bot` 命令的评论作者身份（GitHub `author_association` 值，大小写不敏感）；`['*']` 允许所有人，空数组禁止所有人 |
 | `review.models` | `[]`（用部署默认模型） | 评审模型的候选列表 `[{provider, model}]`。**判断发生在首次创建 PR 会话时**（不在插件挂载时报错）：取第一个「provider 已注册且模型在该 provider 目录中」的候选；全部不可用时本次评审终止、游标记录失败（退避后重试）。「可用」= 目录判定（`llm.listModels`），不做真实连接探测。留空则用部署的 `agentDefaultModel` |
 | `mcp.command` | — | 启动每回合 GitHub MCP server 的命令（必填） |

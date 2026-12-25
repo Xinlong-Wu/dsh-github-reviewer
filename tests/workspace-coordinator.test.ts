@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -16,7 +16,8 @@ afterEach(async () => {
 })
 
 async function fixture() {
-  const root = await mkdtemp(join(tmpdir(), 'github-reviewer-workspace-'))
+  // WorkspaceRegistry returns a canonical path, including on macOS (/var → /private/var).
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'github-reviewer-workspace-')))
   dirs.push(root)
   const workspaceDir = join(root, 'reviewer')
   const attachedSessionIds: SessionId[] = []
@@ -40,12 +41,15 @@ describe('WorkspaceCoordinator session accounting', () => {
     const state = await fixture()
     const otherDir = join(state.workspaceDir, 'other')
     await mkdir(otherDir, { recursive: true })
+    const alias = join(state.workspaceDir, 'alias')
+    await symlink(state.workspaceDir, alias, 'junction')
     const matching = SessionId('github:reviewer:owner:repo:pr:7')
     const headers = [
-      { id: matching, cwd: state.workspaceDir },
+      { id: matching, cwd: alias },
       { id: SessionId('github:other:owner:repo:pr:8'), cwd: state.workspaceDir },
       { id: SessionId('github:reviewer:manual-session'), cwd: state.workspaceDir },
       { id: SessionId('github:reviewer:owner:repo:pr:9'), cwd: otherDir },
+      { id: SessionId('github:reviewer:owner:repo:pr:10'), cwd: join(otherDir, 'missing') },
       { id: SessionId('ordinary-session'), cwd: state.workspaceDir },
     ] as SessionHeader[]
     const coordinator = new WorkspaceCoordinator(silentLogger(), async () => ({ headers, complete: true }))

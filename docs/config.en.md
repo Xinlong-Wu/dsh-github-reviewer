@@ -38,16 +38,16 @@ After installing the bundle, complete the default `github-reviewer` row's runtim
 
 Multiple accounts = another plugin instance with the same `name`, each running its own poll loop. The default instance exposes the Web card without an explicit field because `uiSettings` defaults to `true`; extra accounts remain composition-managed and must explicitly set `uiSettings: false`.
 
-The **GitHub Reviewer** Web card starts collapsed and overrides only `repositories`, `pollIntervalMs`, workspace fields, and `review.*`. Repositories use searchable owner (organization or user)/repository Combobox rows with icon-only add/remove actions. On first focus, the Host uses the configured credential and `baseUrl` to page accessible repositories: PAT mode calls `/user/repos`, while GitHub App mode calls `/installation/repositories`. Owner suggestions are derived from those repositories, and repository suggestions are filtered by the current owner. Tokens, private keys, and raw API responses never cross into the browser. Both fields always accept free text; a catalog failure or value outside the catalog produces only a non-blocking notice and never prevents saving. Model candidates use provider/model select rows sourced from the Host `llm.models` catalog. Candidates are prioritized top to bottom and can be reordered by dragging the handle or using Arrow Up/Down while it is focused. Authentication, GitHub URLs, and MCP process settings remain in `cordis.patch.yml`. Saving writes the settings user-override layer rather than rewriting the profile, and clearing a field restores inheritance from the profile. A successful save means “persisted and asynchronous reviewer-runtime restart requested,” not that the whole DSH process restarted.
+Open **GitHub Reviewer → Settings** in the sidebar to edit `repositories`, `pollIntervalMs`, and `review.*`. Saving the form leaves the Host's working directory and workspace title unchanged. Focusing a repository input loads suggestions from the Host (`/user/repos` for a PAT or `/installation/repositories` for a GitHub App). You can still enter an owner and repository manually if the directory is unavailable. Choose review candidates from the DSH model catalog, then drag the handles or use the arrow keys to change their priority.
 
-`settings`, `workspaceRegistry`, and the Client UI are optional injected companions. Missing or later-unmounted companions do not stop the Host reviewer; detaching settings falls back to composition config and restarts only the internal reviewer runtime.
+Save commits the staged edits as one revision-checked update to the entry through DSH's configuration service. Reset restores an inherited value; a conflict keeps your draft rather than overwriting another edit. Authentication, GitHub URLs and MCP process settings stay deployment-managed. Saving does not restart DSH; check the panel for the reviewer's state after a change.
 
 ## Config reference
 
 | Field | Default | Description |
 |---|---|---|
 | `name` | `default` | Account label used in logs and the cursor record key |
-| `uiSettings` | `true` | Register the fixed `github-reviewer` Web settings namespace; only one instance may enable it and extra accounts must explicitly set it to `false` |
+| `uiSettings` | `true` | Provide the primary instance's status and repository directory to the WebUI; set this to `false` on additional accounts |
 | `appId` | — | GitHub App ID (required in App mode) |
 | `installationId` | — | GitHub App installation ID used to mint installation tokens (required in App mode) |
 | `privateKeyPath` | — | Local PEM private key path for signing GitHub App JWTs (required in App mode) |
@@ -56,13 +56,14 @@ The **GitHub Reviewer** Web card starts collapsed and overrides only `repositori
 | `webUrl` | `https://github.com` | GitHub web URL and MCP `GITHUB_HOST` value |
 | `pollIntervalMs` | `120000` | Interval between PR polling passes |
 | `repositories` | `[]` | Repository allowlist in `owner/repo` form; an empty list keeps the reviewer running but polls no repositories |
-| `workspaceDir` | `$DSH_HOME/github-reviewer/<name>` | Review/chat session directory; registered as a harness workspace when `@deepseek-ai/dsh-workspace` is mounted (the web profile includes it and it publishes `workspaceRegistry`), so PR sessions group there instead of the ungrouped bucket |
-| `workspaceTitle` | `GithubReviewer` | Display title of that workspace |
+| `showInWorkspace` | `false` | New PR sessions appear in GitHub Reviewer → Review sessions instead of the workspace or ungrouped list. Set to `true` to opt in to ordinary workspace grouping for new sessions. Existing session origins do not change. |
+| `workspaceDir` | `$DSH_HOME/github-reviewer/<name>` | Working directory used in either mode |
+| `workspaceTitle` | `GithubReviewer` | Title for newly registered workspaces when `showInWorkspace` is enabled |
 | `review.maxToolCalls` | `30` | Tool-call budget for one review turn; the guard rejects further calls |
 | `review.toolTimeoutMs` | `30000` | Per-tool-call timeout |
 | `review.toolResultLimit` | `60000` | Maximum tool-result characters returned to the model per call |
 | `review.timeoutMs` | `900000` | Overall deadline for one turn; the agent is cancelled past it |
-| `review.defaultInstructions` | — | Fallback instructions used only when `.github/review_instructions.md` is missing from the base repository |
+| `review.defaultInstructions` | — (blank uses built-in guidance) | Custom fallback instructions when `.github/review_instructions.md` is missing from the base repository; the repository file remains authoritative |
 | `review.commandAuthorAssociations` | `['OWNER','MEMBER','COLLABORATOR']` | GitHub `author_association` values allowed to trigger `/review` and `/bot` commands (case-insensitive); `['*']` allows everyone, an empty array allows no one |
 | `review.models` | `[]` (use the deployment default) | Ordered review-model candidates `[{provider, model}]`. **Resolved at the first session creation**, not at plugin mount: the first candidate whose provider is registered and whose model appears in that provider's catalog wins; when none is available that review is aborted and the failure is recorded in the cursor (retried after backoff). "Available" is a catalog check (`llm.listModels`), not a live connection probe. Empty uses the deployment's `agentDefaultModel` |
 | `mcp.command` | — | Command used to start the per-turn GitHub MCP server (required) |

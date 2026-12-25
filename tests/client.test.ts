@@ -241,6 +241,21 @@ describe('GitHubClient comments', () => {
     expect(urls[0]).toContain('/issues/42/comments')
     expect(urls[1]).toContain('/pulls/42/comments/7/replies')
   })
+
+  it('fails closed when comment pagination exceeds the page budget', async () => {
+    const rows = Array.from({ length: 100 }, (_, id) => ({ id: id + 1, body: 'x', html_url: 'u', created_at: '2026-01-01T00:00:00Z', user: { login: 'a', type: 'User' } }))
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify(rows), { status: 200 }))
+    await expect(client(fetchImpl as typeof fetch).listIssueComments(repo, 42)).rejects.toThrow('exceeded')
+    expect(fetchImpl).toHaveBeenCalledTimes(50)
+  })
+
+  it('rejects an updated or closed PR before a review write', async () => {
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ number: 42, state: 'closed', draft: false, head: { sha: 'head-sha' } }), { status: 200 }))
+    await expect(client(fetchImpl as typeof fetch).assertReviewHead({
+      number: 42, title: '', body: '', htmlUrl: '', draft: false, changedFiles: 0, additions: 0, deletions: 0,
+      head: { sha: 'head-sha', ref: 'feature', repo }, base: { sha: 'base', ref: 'main', repo },
+    }, new AbortController().signal)).rejects.toThrow('changed')
+  })
 })
 
 describe('GitHubClient error handling', () => {

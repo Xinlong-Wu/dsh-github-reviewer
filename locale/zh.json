@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "GitHub 评审器",
+    "description": "从左侧栏打开「GitHub 评审器」，查看后台状态并配置监控仓库和模型。配置 GitHub 凭据及 MCP server 后，后台会对开放的非草稿 PR 调用模型并发布 COMMENT 评审；只打开面板不会触发评审。"
+  }
+}

@@ -1,16 +1,7 @@
 import { defineConfig } from 'tsdown'
 
 const id = 'dsh-github-reviewer'
-const externals = [
-  'react',
-  'react/jsx-runtime',
-  'react-dom',
-  'react-dom/client',
-  '@deepseek-ai/cordis',
-  '@deepseek-ai/dsh-client-ui-slots',
-  '@deepseek-ai/dsh-client-ui-primitives',
-  '@deepseek-ai/dsh-client-runtime/client',
-]
+const externals = ['react', 'react/jsx-runtime']
 
 export default defineConfig({
   name: `${id}/client`,
@@ -19,11 +10,17 @@ export default defineConfig({
   format: 'cjs',
   platform: 'browser',
   target: 'es2022',
+  tsconfig: 'tsconfig.client.json',
   dts: false,
   sourcemap: true,
   clean: false,
-  external: externals,
-  noExternal: (specifier: string) => externals.includes(specifier) ? undefined : true,
+  minify: true,
+  define: { 'process.env.NODE_ENV': '"production"' },
+  deps: {
+    neverBundle: externals,
+    alwaysBundle: (specifier: string) => externals.includes(specifier) ? undefined : true,
+    onlyBundle: ['immer', 'zod', '@deepseek-ai/dsh-typert-protocol'],
+  },
   outputOptions: {
     entryFileNames: 'client.js',
     banner: `window.__ModuleLoader__.load({ id: ${JSON.stringify(id)}, factory: (require) => {`,
