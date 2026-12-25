@@ -20,7 +20,7 @@ for (const path of [manifest.dsh.bundle.patch, manifest.exports['.'].default, ma
   assert.ok(files.has(path.replace(/^\.\//, '')), `missing from npm package: ${path}`)
 }
 for (const language of ['en', 'zh']) {
-  const path = manifest.exports['./locale/*.json'].replace('*', language)
+  const path = manifest.exports['./locale/*.json'].replaceAll('*', language)
   assert.ok(files.has(path.slice(2)), `missing locale ${language}`)
   const { meta } = JSON.parse(read(path))
   assert.ok(meta.title && meta.description, `missing display metadata for ${language}`)
