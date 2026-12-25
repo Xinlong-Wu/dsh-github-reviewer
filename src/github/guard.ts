@@ -12,7 +12,8 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { McpHost, RawMcpTool } from './mcp-host.ts'
 import type { PullRequest, Repository, ReviewInstructions } from './model.ts'
 import { fullName, sameRepo, shortSHA } from './model.ts'
-import { redactSecrets } from './sanitizer.ts'
+import { redactSecrets, sanitizeReviewPromptText } from './sanitizer.ts'
+import { discussionPages, historyMethods, type DiscussionSnapshot, type HistoryMethod } from './discussion.ts'
 
 /** Prefix of model-facing guarded tool names (`mcp_github_<remote>`). */
 export const GITHUB_MCP_TOOL_PREFIX = 'mcp_github_'
@@ -26,8 +27,17 @@ const ALLOWED_REVIEW_REMOTE_TOOLS = new Set([
 ])
 
 /** `pull_request_read` methods allowed in an automated review. */
-const ALLOWED_REVIEW_READ_METHODS = new Set(['get', 'get_diff', 'get_files', 'get_status', 'get_check_runs'])
-const ALLOWED_REVIEW_READ_METHOD_LIST = ['get', 'get_diff', 'get_files', 'get_status', 'get_check_runs']
+const ALLOWED_REVIEW_READ_METHOD_LIST = ['get', 'get_diff', 'get_files', 'get_status', 'get_check_runs', ...historyMethods]
+const ALLOWED_REVIEW_READ_METHODS = new Set(ALLOWED_REVIEW_READ_METHOD_LIST)
+
+export interface ReviewContext {
+  manual: boolean
+  discussion: DiscussionSnapshot
+  resultLimit: number
+  assertHead(signal: AbortSignal): Promise<void>
+  reply(threadId: string, body: string, signal: AbortSignal): Promise<void>
+}
+export interface SkipDecision { scope: 'current' | 'pr'; reason: string }
 
 /** Log-line cap for error summaries. */
 const REVIEW_LOG_TEXT_LIMIT = 500
@@ -47,6 +57,19 @@ const CHANGED_FILES_MAX_PAGES = 50
  * reviewed, and {@link toolCallsExecuted} to enforce the tool-call budget.
  */
 export class ReviewGuardState {
+  skipped?: SkipDecision
+  replies = 0
+  readonly replied = new Set<string>()
+  replyFailed = false
+  codeRead = false
+  readonly history = new Map<HistoryMethod, { pages: string[]; read: Set<number> }>()
+  private writes = Promise.resolve()
+
+  serialize<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.writes.then(action)
+    this.writes = result.then(() => {}, () => {})
+    return result
+  }
   submittedComment = false
   writeAttempted = false
   pendingReviewCreated = false
@@ -71,6 +94,8 @@ export interface TurnSlot {
     pr: PullRequest
     flow: 'review' | 'chat'
     state: ReviewGuardState
+    review?: ReviewContext
+    signal?: AbortSignal
     instructions?: ReviewInstructions
     host: McpHost
   }
@@ -432,10 +457,14 @@ function restrictSchema(
 }
 
 function restrictPullRequestReadSchema(raw: Record<string, unknown>): Record<string, unknown> {
-  return restrictSchema(raw, {
+  const schema = structuredClone(raw)
+  const properties = (schema.properties ??= {}) as Record<string, unknown>
+  properties.method ??= { type: 'string' }
+  properties.page ??= { type: 'integer', minimum: 1 }
+  return restrictSchema(schema, {
     method: {
       enumValues: ALLOWED_REVIEW_READ_METHOD_LIST,
-      description: 'Pull request read operation allowed by the automated review guard. Comments, commits, review comments, and historical reviews are not allowed.',
+      description: 'get_comments, get_reviews and get_review_comments read local discussion pages. Use page starting at 1, follow nextPage.',
     },
   })
 }
@@ -463,6 +492,85 @@ function renderGuardedValue(_args: unknown, value: unknown): Array<{ type: 'text
   const content = (value as Partial<GuardedToolValue> | null | undefined)?.content ?? []
   const text = content.map(block => block.text ?? '').join('')
   return [{ type: 'text', text }]
+}
+
+function readHistory(turn: NonNullable<TurnSlot['current']>, method: HistoryMethod, page: unknown): GuardedToolValue {
+  if (!turn.review || turn.flow !== 'review') throw new Error('History not allowed outside a review')
+  const entry = turn.state.history.get(method) ?? {
+    pages: discussionPages(turn.review.discussion, method, turn.review.resultLimit), read: new Set<number>(),
+  }
+  const n = page === undefined ? 1 : page
+  if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > entry.pages.length) throw new Error('Invalid history page')
+  entry.read.add(n)
+  turn.state.history.set(method, entry)
+  const header = { untrusted: true, page: n, pages: entry.pages.length, nextPage: n < entry.pages.length ? n + 1 : null }
+  return { content: [{ type: 'text', text: `${JSON.stringify(header)}\n${entry.pages[n - 1]}` }] }
+}
+
+function checkInspection(turn: NonNullable<TurnSlot['current']>): ReviewContext {
+  const { state, review } = turn
+  if (!review || turn.flow !== 'review') throw new Error('No active review context')
+  if (state.skipped || state.submittedComment || state.replyFailed) throw new Error('This review is already closed or requires verification')
+  if (!state.codeRead) throw new Error('Read the current diff or changed files first')
+  const { comments, reviews, threads } = review.discussion
+  const sizes = [comments.length, reviews.length, threads.length]
+  for (const [i, method] of historyMethods.entries()) {
+    const entry = state.history.get(method)
+    if (sizes[i] && (!entry || entry.read.size !== entry.pages.length)) throw new Error(`Read all ${method} pages before deciding`)
+  }
+  return review
+}
+
+function localReviewTool(name: 'skip_review' | 'reply_review_thread', pr: PullRequest, slot: TurnSlot,
+  limits: { maxToolCalls: number; toolTimeoutMs: number }): ToolDefinition {
+  const skip = name === 'skip_review'
+  return {
+    name, timeoutMs: limits.toolTimeoutMs,
+    description: skip ? 'End this review silently before any write. current skips this SHA; pr pauses automatic reviews until /review.'
+      : 'Add new evidence to one unresolved thread in this PR. Posts immediately, once per thread.',
+    parameters: {
+      type: 'object', additionalProperties: false, required: skip ? ['scope', 'reason'] : ['threadId', 'body'],
+      properties: skip ? { scope: { type: 'string', enum: ['current', 'pr'] }, reason: { type: 'string', minLength: 1, maxLength: 500 } }
+        : { threadId: { type: 'string' }, body: { type: 'string', minLength: 1, maxLength: 10000 } },
+    },
+    output: { schema: { type: 'object', properties: { content: { type: 'array', items: {} } }, required: ['content'] }, render: renderGuardedValue },
+    async execute(args, exec) {
+      const turn = slot.current
+      if (!turn || turn.flow !== 'review' || !sameRepo(turn.pr.base.repo, pr.base.repo) || turn.pr.number !== pr.number) throw new Error('Not an active review for this PR')
+      const { state } = turn
+      const signal = AbortSignal.any([exec.signal, turn.signal ?? exec.signal, AbortSignal.timeout(limits.toolTimeoutMs)])
+      return state.serialize(async (): Promise<GuardedToolValue> => {
+        signal.throwIfAborted()
+        if (turn !== slot.current || state.toolCallsExecuted >= limits.maxToolCalls) throw new Error('Inactive or exhausted review')
+        state.toolCallsExecuted++
+        const review = checkInspection(turn)
+        const fields = args as Record<string, unknown>
+        if (!fields || Object.keys(fields).length !== 2) throw new Error('Expected exactly two arguments')
+  if (skip) {
+          const { scope } = fields
+          const reason = sanitizeReviewPromptText(stringArg(fields, 'reason').value).trim()
+          if ((scope !== 'current' && scope !== 'pr') || !reason || reason.length > 500) throw new Error('Invalid scope or reason')
+          if (state.writeAttempted) throw new Error('Cannot skip after attempting a write')
+          if (scope === 'pr' && review.manual) throw new Error('A manual /review cannot pause this PR')
+          await review.assertHead(signal)
+          signal.throwIfAborted()
+          if (turn !== slot.current) throw new Error('Review ended')
+          state.skipped = { scope, reason }
+        } else {
+          const threadId = stringArg(fields, 'threadId').value
+          const body = stringArg(fields, 'body').value
+          const target = review.discussion.threads.find(row => row.id === threadId)
+          if (!target || target.isResolved || !body || body.length > 10000 || state.replied.has(threadId)) throw new Error('Invalid, resolved or already answered thread')
+          if (state.pendingReviewCreated || state.submitAttempted) throw new Error('Reply before creating a pending review')
+          state.writeAttempted = true
+          state.replied.add(threadId)
+          try { await review.reply(threadId, body, signal) } catch (error) { state.replyFailed = true; throw error }
+          state.replies++
+        }
+        return { content: [{ type: 'text', text: skip ? 'Skipped. End the turn now.' : 'Reply posted.' }] }
+      })
+    },
+  }
 }
 
 /** One guarded tool built from a discovered MCP tool. */
@@ -508,6 +616,8 @@ function buildGuardedTool(
     async execute(args, exec): Promise<GuardedToolValue> {
       const turn = slot.current
       if (turn === undefined) throw new Error('github reviewer turn is not active')
+      if (turn.pr.number !== pr.number || !sameRepo(turn.pr.base.repo, pr.base.repo)) throw new Error('Wrong PR session')
+      if (turn.state.skipped) throw new Error('Review already skipped')
       if (turn.flow === 'chat' && CHAT_FORBIDDEN_WRITE_TOOLS.has(remote)) {
         throw new Error('github review write tools are not available during /bot chat turns')
       }
@@ -518,12 +628,30 @@ function buildGuardedTool(
         throw new Error(`github review hit the max_tool_calls limit (${limits.maxToolCalls})`)
       }
       turn.state.toolCallsExecuted++
-      recordWriteAttempt(remote, sanitized, turn.state)
-      const callSignal = AbortSignal.any([exec.signal, AbortSignal.timeout(limits.toolTimeoutMs)])
-      const result = await turn.host.call(remote, sanitized, callSignal)
-      recordWriteResult(remote, sanitized, result, turn, logger)
-      if (result.isError) throw new Error(result.content)
-      return { content: [{ type: 'text', text: result.content }] }
+      const callSignal = AbortSignal.any([exec.signal, turn.signal ?? exec.signal, AbortSignal.timeout(limits.toolTimeoutMs)])
+      const method = stringArg(sanitized, 'method').value
+      const history = historyMethods.find(key => key === method)
+      if (remote === 'pull_request_read' && history) return readHistory(turn, history, sanitized.page)
+      const write = CHAT_FORBIDDEN_WRITE_TOOLS.has(remote)
+      const run = async (): Promise<GuardedToolValue> => {
+        callSignal.throwIfAborted()
+        if (slot.current !== turn || turn.state.skipped) throw new Error('Review no longer active')
+        if (write && turn.review) {
+          const review = checkInspection(turn)
+          if (method === 'create' && turn.state.pendingReviewCreated) throw new Error('Review already created')
+          await review.assertHead(callSignal)
+          callSignal.throwIfAborted()
+          if (slot.current !== turn) throw new Error('Review ended')
+        }
+        recordWriteAttempt(remote, sanitized, turn.state)
+        const result = await turn.host.call(remote, sanitized, callSignal)
+        recordWriteResult(remote, sanitized, result, turn, logger)
+        if (result.isError) throw new Error(result.content)
+        if (remote === 'pull_request_read' && (method === 'get_files' || method === 'get_diff')
+          && result.content.trim() && !result.content.includes('[tool result truncated]')) turn.state.codeRead = true
+        return { content: [{ type: 'text', text: result.content }] }
+      }
+      return write ? turn.state.serialize(run) : run()
     },
   }
   return definition
@@ -656,6 +784,9 @@ export function buildGuardedToolDefinitions(
     }
     seen.add(remote)
     out.push(buildGuardedTool(tool, pr, slot, limits, logger))
+  }
+  if (seen.has('pull_request_read') && slot.current?.review !== undefined) {
+    out.push(localReviewTool('skip_review', pr, slot, limits), localReviewTool('reply_review_thread', pr, slot, limits))
   }
   return out
 }

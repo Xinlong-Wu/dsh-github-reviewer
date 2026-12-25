@@ -4,6 +4,7 @@ import {
   DEFAULT_REVIEW_TIMEOUT_MS,
   DEFAULT_TOOL_RESULT_LIMIT,
   DEFAULT_TOOL_TIMEOUT_MS,
+  MissingRuntimeConfiguration,
   normalizeAccountConfig,
   validateAccountRuntime,
 } from '../src/config.ts'
@@ -30,6 +31,7 @@ describe('normalizeAccountConfig', () => {
     expect(normalized.baseUrl).toBe('https://api.github.com')
     expect(normalized.webUrl).toBe('https://github.com')
     expect(normalized.uiSettings).toBe(true)
+    expect(normalized.showInWorkspace).toBe(false)
     expect(normalized.review).toEqual({
       maxToolCalls: DEFAULT_MAX_TOOL_CALLS,
       toolTimeoutMs: DEFAULT_TOOL_TIMEOUT_MS,
@@ -44,6 +46,7 @@ describe('normalizeAccountConfig', () => {
 
   it('keeps an explicit uiSettings opt-out for additional instances', () => {
     expect(normalizeAccountConfig({ ...base, uiSettings: false }).uiSettings).toBe(false)
+    expect(normalizeAccountConfig({ ...base, showInWorkspace: true }).showInWorkspace).toBe(true)
   })
 
   it('keeps partial review overrides and defaults the rest', () => {
@@ -126,6 +129,14 @@ describe('validateAccountRuntime', () => {
       mcp: { command: 'x', args: ['y'], env: {}, cwd: '' },
     } as AccountConfig)
     expect(() => validateAccountRuntime('reviewer', normalized)).toThrow('mutually exclusive')
+  })
+
+  it('distinguishes an incomplete deployment from invalid user-supplied values', () => {
+    const missing = normalizeAccountConfig({ ...base, appId: '', mcp: undefined })
+    expect(() => validateAccountRuntime('reviewer', missing)).toThrow(MissingRuntimeConfiguration)
+    const invalid = normalizeAccountConfig({ ...base, appId: '', repositories: ['bad-repo'], mcp: undefined })
+    expect(() => validateAccountRuntime('reviewer', invalid)).toThrow('must be owner/repo')
+    expect(() => validateAccountRuntime('reviewer', invalid)).not.toThrow(MissingRuntimeConfiguration)
   })
 
   it('accepts an empty repository list as an idle reviewer', () => {

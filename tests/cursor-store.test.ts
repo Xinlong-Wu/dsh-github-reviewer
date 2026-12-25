@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import type { KvTable } from '@deepseek-ai/dsh-storage-domain'
-import { cursorDomainSpec, cursorRowSchema, StorageDomainCursorStore } from '../src/cursor-store.ts'
+import { acquireCursorStore, cursorDomainSpec, cursorRowSchema, StorageDomainCursorStore } from '../src/cursor-store.ts'
 import type { CursorStore } from '../src/cursor-store.ts'
 import {
   CURSOR_STATUS_MISSING_INSTRUCTIONS,
@@ -69,6 +71,63 @@ describe('cursorDomainSpec', () => {
       prs: { 'owner/repo#1': { headSHA: 'aaa', status: 'bogus' } },
     })
     expect(bad.success).toBe(false)
+  })
+})
+
+describe('shared cursor domain on a real DomainFacility', () => {
+  function medium(records: Record<string, unknown>, close: () => Promise<void>) {
+    const ctx = new Context()
+    const open = vi.fn(async () => ({
+      loadAll: async () => ({ tables: { accounts: { ...records } }, global: null }),
+      putRecord: async (_table: string, key: string, value: unknown) => { records[key] = value },
+      close,
+    }))
+    ctx.provide('storage', { backend: { get: () => ({ kv: { open } }) } })
+    return { facility: new DomainFacility(ctx, { backend: 'fixture' }), open }
+  }
+
+  it('concurrent accounts share the existing rows; a new acquire waits for the last close', async () => {
+    const legacy = { prs: { 'owner/repo#1': { headSHA: 'already-reviewed', status: 'reviewed' } } }
+    const records: Record<string, unknown> = { primary: legacy }
+    let unblock!: () => void
+    const closing = new Promise<void>(resolve => { unblock = resolve })
+    const close = vi.fn(() => closing)
+    const { facility, open } = medium(records, close)
+    const [primary, other] = await Promise.all([acquireCursorStore(facility, 'primary'), acquireCursorStore(facility, 'other')])
+    expect(open).toHaveBeenCalledTimes(1)
+    expect(await primary.store.load()).toEqual(legacy)
+    expect(await other.store.load()).toEqual({ prs: {} })
+    await primary.release()
+    await other.store.save({ prs: {} })
+    expect(records).toEqual({ primary: legacy, other: { prs: {} } })
+    expect(close).not.toHaveBeenCalled()
+    const last = other.release()
+    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce())
+    const next = acquireCursorStore(facility, 'primary')
+    expect(open).toHaveBeenCalledTimes(1)
+    unblock()
+    await last
+    const reopened = await next
+    expect(open).toHaveBeenCalledTimes(2)
+    expect(await reopened.store.load()).toEqual(legacy)
+    await reopened.release()
+    await other.release()
+    expect(close).toHaveBeenCalledTimes(2)
+  })
+
+  it('fails closed on invalid persisted data without deleting it; a later open retries', async () => {
+    const invalid = { prs: { 'owner/repo#1': { headSHA: null } } }
+    const records: Record<string, unknown> = { primary: invalid }
+    const close = vi.fn(async () => {})
+    const { facility, open } = medium(records, close)
+    await expect(acquireCursorStore(facility, 'primary')).rejects.toMatchObject({ code: 'invalid-record' })
+    expect(records.primary).toBe(invalid)
+    expect(close).toHaveBeenCalledOnce()
+    records.primary = { prs: {} }
+    const result = await acquireCursorStore(facility, 'primary')
+    expect(await result.store.load()).toEqual(records.primary)
+    await result.release()
+    expect(open).toHaveBeenCalledTimes(2)
   })
 })
 

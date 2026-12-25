@@ -1,13 +1,9 @@
 /** Reactive staged form controller for the GitHub reviewer settings card. */
 
-import type { IApiClient, SettingsPathOpView } from '@deepseek-ai/dsh-api-remotes/client'
-import {
-  createSnapshotStore,
-  type SettingsScope,
-  type SettingsScopeSnapshot,
-  type SnapshotStore,
-} from '@deepseek-ai/dsh-client-runtime/client'
-import type { AccessibleRepository, RepositoryCatalog } from '../repository-catalog-contract.ts'
+import type { ClientRemote, SettingsPathOpView } from '@deepseek-ai/dsh-api-remotes/client'
+import { createStore, type Observable } from './store.ts'
+import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
+import type { AccessibleRepository, RepositoryCatalog, ReviewerStatus } from '../repository-catalog-contract.ts'
 import type { ReviewerSettings, ReviewerSettingsModel } from '../settings-contract.ts'
 
 export const SETTINGS_NAMESPACE = 'github-reviewer'
@@ -70,11 +66,16 @@ export interface ReviewerRepositoryCatalogState {
 export type RepositoryCatalogLoader = (signal?: AbortSignal) => Promise<RepositoryCatalog>
 
 export interface GithubReviewerCardState {
-  available: boolean
+  form: 'loading' | 'ready' | 'unavailable' | 'error'
+  health: ReviewerStatus | null
+  checking: boolean
+  canListRepositories: boolean
+  canListModels: boolean
   writable: boolean
   saving: boolean
   dirty: boolean
   failed: boolean
+  saved: boolean
   fields: Record<ReviewerTextField, ReviewerFieldState>
   repositories: ReviewerCollectionState<RepositoryDraft>
   repositoryCatalog: ReviewerRepositoryCatalogState
@@ -83,7 +84,9 @@ export interface GithubReviewerCardState {
 }
 
 export interface GithubReviewerCardFace {
-  hooks: { githubReviewerCard: SnapshotStore<GithubReviewerCardState> }
+  hooks: { githubReviewerCard: Observable<GithubReviewerCardState> }
+  open(): () => void
+  refresh(): void
   edit(field: ReviewerTextField, text: string): void
   reset(field: ReviewerField): void
   addRepository(): void
@@ -101,12 +104,20 @@ export interface GithubReviewerCardFace {
   discard(): void
 }
 
-type ReviewerApi = Pick<IApiClient, 'settings' | 'llm'>
+export interface ReviewerServices {
+  form(): ConfigForm<ReviewerSettings>
+  ensureSettings(): Promise<void>
+  catalog: ClientRemote['models']['catalog']
+  status(): Promise<ReviewerStatus>
+  repositories: RepositoryCatalogLoader
+}
+
+type ReviewerJsonValue = string | number | boolean | null | ReviewerJsonValue[] | { readonly [key: string]: ReviewerJsonValue }
 
 interface FieldSpec {
   path: readonly string[]
   format(value: ReviewerSettings): string
-  parse(text: string): unknown | undefined
+  parse(text: string): ReviewerJsonValue | undefined
 }
 
 const positiveInteger = (text: string): number | undefined => {
@@ -116,8 +127,11 @@ const positiveInteger = (text: string): number | undefined => {
 }
 
 const specs: Record<ReviewerTextField, FieldSpec> = {
-  pollIntervalMs: { path: ['pollIntervalMs'], format: value => String(value.pollIntervalMs), parse: positiveInteger },
-  workspaceDir: { path: ['workspaceDir'], format: value => value.workspaceDir, parse: text => text.trim() || undefined },
+  pollIntervalMs: { path: ['pollIntervalMs'], format: value => String(value.pollIntervalMs), parse: text => {
+    const value = positiveInteger(text)
+    return value !== undefined && value >= 1000 ? value : undefined
+  } },
+  workspaceDir: { path: ['workspaceDir'], format: value => value.workspaceDir, parse: text => text.trim() },
   workspaceTitle: { path: ['workspaceTitle'], format: value => value.workspaceTitle, parse: text => text.trim() || undefined },
   maxToolCalls: { path: ['review', 'maxToolCalls'], format: value => String(value.review.maxToolCalls), parse: positiveInteger },
   toolTimeoutMs: { path: ['review', 'toolTimeoutMs'], format: value => String(value.review.toolTimeoutMs), parse: positiveInteger },
@@ -181,12 +195,17 @@ function modelsInvalid(rows: readonly ReviewerSettingsModel[]): boolean {
 
 /** Own staged edits, the model directory, and one revision-fenced mutation per Save. */
 export class GithubReviewerCardController {
-  private readonly store = createSnapshotStore<GithubReviewerCardState>({
-    available: false,
+  private readonly store = createStore<GithubReviewerCardState>({
+    form: 'loading',
+    health: null,
+    checking: true,
+    canListRepositories: false,
+    canListModels: false,
     writable: false,
     saving: false,
     dirty: false,
     failed: false,
+    saved: false,
     fields: emptyFields(),
     repositories: { rows: [], overridden: false, invalid: false },
     repositoryCatalog: { loading: false, loaded: false, error: null, repositories: [] },
@@ -203,33 +222,119 @@ export class GithubReviewerCardController {
   private modelGeneration = 0
   private repositoryGeneration = 0
   private repositoryAbort: AbortController | undefined
-  private readonly unsubscribe: () => void
+  private unsubscribe?: () => void
+  private scope?: ConfigForm<ReviewerSettings>
+  private healthGeneration = 0
+  private views = 0
+  private canMutate = false
+  private modelsRequested = false
 
-  constructor(
-    private readonly scope: SettingsScope<ReviewerSettings>,
-    private readonly api: ReviewerApi,
-    private readonly loadRepositoryCatalog: RepositoryCatalogLoader = async () => ({ repositories: [] }),
-  ) {
-    this.unsubscribe = scope.subscribe(() => { this.acceptScope() })
+  constructor(private readonly services: ReviewerServices) {}
+
+  /** Entering either surface checks the real singleton owner. Closing keeps the draft, not pending reads. */
+  open(): () => void {
+    if (this.disposed) return () => {}
+    if (++this.views === 1) void this.refresh()
+    return () => {
+      if (--this.views !== 0 || this.disposed) return
+      this.invalidateReads()
+      this.unsubscribe?.()
+      this.unsubscribe = undefined
+    }
+  }
+
+  reconnect(): void {
+    this.invalidateReads()
+    if (this.views > 0) void this.refresh()
+  }
+
+  private invalidateReads(): void {
+    ++this.healthGeneration
+    ++this.modelGeneration
+    this.modelsRequested = false
+    this.invalidateRepositoryCatalog()
+    this.store.update(draft => { draft.health = null; draft.checking = true; draft.modelCatalog.loading = false })
+  }
+
+  /** Updated by Cordis access effects; a revoked capability also fences its pending reads. */
+  setAccess(action: 'mutate' | 'models' | 'repositories', allowed: boolean): void {
+    if (this.disposed) return
+    if (action === 'mutate') {
+      this.canMutate = allowed
+      this.acceptScope()
+    } else if (action === 'repositories') {
+      this.store.update(draft => { draft.canListRepositories = allowed })
+      if (!allowed) this.invalidateRepositoryCatalog()
+    } else {
+      this.store.update(draft => { draft.canListModels = allowed })
+      if (!allowed) {
+        ++this.modelGeneration
+        this.modelsRequested = false
+        this.store.update(draft => { draft.modelCatalog = { loading: false, groups: [], failures: [], error: null } })
+      } else if (this.canRead()) void this.refreshModelCatalog()
+    }
+  }
+
+  private canRead(): boolean {
+    const state = this.store.getSnapshot()
+    return !this.disposed && this.views > 0 && state.health !== null && state.form === 'ready'
+  }
+
+  async refresh(): Promise<void> {
+    if (this.views === 0 || this.disposed) return
+    const generation = ++this.healthGeneration
+    this.store.update(draft => { draft.checking = true })
+    let health: ReviewerStatus
+    try {
+      health = await this.services.status()
+    } catch {
+      if (generation === this.healthGeneration) {
+        this.invalidateReads()
+        this.store.update(draft => { draft.checking = false })
+      }
+      return
+    }
+    if (generation !== this.healthGeneration) return
+    this.store.update(draft => { draft.health = health; draft.checking = false })
+    try {
+      this.scope ??= this.services.form()
+      this.unsubscribe ??= this.scope.subscribe(() => {
+        this.acceptScope()
+        if (!this.modelsRequested && this.canRead()) void this.refreshModelCatalog()
+      })
+      this.acceptScope()
+      await this.services.ensureSettings()
+    } catch {
+      if (generation === this.healthGeneration) this.store.update(draft => { draft.form = 'error' })
+      return
+    }
+    if (generation !== this.healthGeneration) return
     this.acceptScope()
-    void this.refreshModelCatalog()
+    if (this.scope.getSnapshot().status === 'loading') this.store.update(draft => { draft.form = 'error' })
+    if (!this.modelsRequested && this.canRead()) void this.refreshModelCatalog()
   }
 
   inject(): GithubReviewerCardFace {
+    const stage = (action: () => void) => {
+      const state = this.store.getSnapshot()
+      if (this.canRead() && state.form === 'ready' && state.writable) action()
+    }
     return {
       hooks: { githubReviewerCard: this.store },
-      edit: (field, text) => { this.edit(field, text) },
-      reset: field => { this.reset(field) },
-      addRepository: () => { this.addRepository() },
-      editRepository: (index, key, text) => { this.editRepository(index, key, text) },
+      open: () => this.open(),
+      refresh: () => { void this.refresh() },
+      edit: (field, text) => stage(() => this.edit(field, text)),
+      reset: field => stage(() => this.reset(field)),
+      addRepository: () => stage(() => this.addRepository()),
+      editRepository: (index, key, text) => stage(() => this.editRepository(index, key, text)),
       ensureRepositoryCatalog: () => { this.ensureRepositoryCatalog() },
       retryRepositoryCatalog: () => { void this.refreshRepositoryCatalog() },
-      removeRepository: index => { this.removeRepository(index) },
-      addModel: () => { this.addModel() },
-      editModelProvider: (index, provider) => { this.editModelProvider(index, provider) },
-      editModel: (index, model) => { this.editModel(index, model) },
-      removeModel: index => { this.removeModel(index) },
-      moveModel: (fromIndex, toIndex) => { this.moveModel(fromIndex, toIndex) },
+      removeRepository: index => stage(() => this.removeRepository(index)),
+      addModel: () => stage(() => this.addModel()),
+      editModelProvider: (index, provider) => stage(() => this.editModelProvider(index, provider)),
+      editModel: (index, model) => stage(() => this.editModel(index, model)),
+      removeModel: index => stage(() => this.removeModel(index)),
+      moveModel: (fromIndex, toIndex) => stage(() => this.moveModel(fromIndex, toIndex)),
       retryModels: () => { void this.refreshModelCatalog() },
       save: () => { void this.save() },
       discard: () => { this.discard() },
@@ -238,11 +343,12 @@ export class GithubReviewerCardController {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    ++this.healthGeneration
     ++this.modelGeneration
     ++this.repositoryGeneration
     this.repositoryAbort?.abort()
     this.repositoryAbort = undefined
-    this.unsubscribe()
+    this.unsubscribe?.()
     await this.saveTail
   }
 
@@ -266,7 +372,7 @@ export class GithubReviewerCardController {
   }
 
   async refreshRepositoryCatalog(): Promise<void> {
-    if (this.disposed) return
+    if (!this.canRead() || !this.store.getSnapshot().canListRepositories) return
     const generation = ++this.repositoryGeneration
     this.repositoryAbort?.abort()
     const abort = new AbortController()
@@ -276,7 +382,7 @@ export class GithubReviewerCardController {
       draft.repositoryCatalog.error = null
     })
     try {
-      const catalog = await this.loadRepositoryCatalog(abort.signal)
+      const catalog = await this.services.repositories(abort.signal)
       if (this.disposed || abort.signal.aborted || generation !== this.repositoryGeneration) return
       this.store.update((draft) => {
         draft.repositoryCatalog.loading = false
@@ -298,17 +404,18 @@ export class GithubReviewerCardController {
   }
 
   async refreshModelCatalog(): Promise<void> {
-    if (this.disposed) return
+    if (!this.canRead() || !this.store.getSnapshot().canListModels) return
+    this.modelsRequested = true
     const generation = ++this.modelGeneration
     this.store.update((draft) => {
       draft.modelCatalog.loading = true
       draft.modelCatalog.error = null
     })
     try {
-      const response = await this.api.llm.models({})
-      if (!response.result.ok) throw new Error(response.result.error.message)
+      const response = await this.services.catalog()
+      if (!response.ok) throw response.error
       if (this.disposed || generation !== this.modelGeneration) return
-      const { groups, failures } = response.result.value
+      const { groups, failures } = response.value
       this.store.update((draft) => {
         draft.modelCatalog.loading = false
         draft.modelCatalog.error = null
@@ -329,13 +436,14 @@ export class GithubReviewerCardController {
   }
 
   private markDirty(field: ReviewerField): void {
-    if (this.dirty.size === 0) this.draftRevision = this.scope.getSnapshot().revision
+    if (this.dirty.size === 0) this.draftRevision = this.scope?.getSnapshot().revision
     this.dirty.add(field)
     this.resets.delete(field)
     this.fieldVersions.set(field, ++this.editVersion)
     this.store.update((draft) => {
       draft.dirty = true
       draft.failed = false
+      draft.saved = false
       if (field === 'repositories' || field === 'models') draft[field].overridden = true
       else draft.fields[field].overridden = true
     })
@@ -438,8 +546,7 @@ export class GithubReviewerCardController {
   }
 
   private reset(field: ReviewerField): void {
-    const snapshot = this.scope.getSnapshot()
-    const base = snapshot.base
+    const base = this.scope?.getSnapshot().base
     if (typeof base !== 'object' || base === null || Array.isArray(base)) return
     const value = base as ReviewerSettings
     this.markDirty(field)
@@ -468,12 +575,13 @@ export class GithubReviewerCardController {
     this.resets.clear()
     this.fieldVersions.clear()
     this.draftRevision = undefined
+    this.store.update(draft => { draft.saved = false })
     this.acceptScope(true)
   }
 
   private save(): Promise<void> {
     const task = this.saveTail.then(async () => {
-      if (this.disposed || this.dirty.size === 0) return
+      if (!this.canRead() || !this.canMutate || this.scope === undefined || this.dirty.size === 0) return
       const snapshot = this.scope.getSnapshot()
       if (snapshot.status !== 'ready' || !snapshot.writable) return
       const state = this.store.getSnapshot()
@@ -507,16 +615,14 @@ export class GithubReviewerCardController {
         ops.push({ op: 'set', path: [...paths[field]], value })
       }
       const expectedRevision = this.draftRevision
-      this.store.update((draft) => { draft.saving = true; draft.failed = false })
+      this.store.update((draft) => { draft.saving = true; draft.failed = false; draft.saved = false })
       try {
-        const response = await this.api.settings.mutate({
-          ns: SETTINGS_NAMESPACE,
-          ops,
-          ...(expectedRevision === undefined ? {} : { expectedRevision }),
-        })
-        if (!response.result.ok) throw new Error(response.result.error.message)
-        const view = response.result.value
-        const savedValue = view.value as ReviewerSettings
+        const landed = await this.scope.mutate(ops, expectedRevision)
+        if (this.disposed) return
+        if (!landed) throw new Error('settings write was rejected or conflicted')
+        const view = this.scope.getSnapshot()
+        const savedValue = view.value
+        if (savedValue === undefined) throw new Error('settings write returned no value')
         for (const { field, version } of submitted) {
           if (this.fieldVersions.get(field) !== version) continue
           this.dirty.delete(field)
@@ -544,9 +650,12 @@ export class GithubReviewerCardController {
           draft.saving = false
           draft.dirty = this.dirty.size > 0
           draft.failed = false
+          draft.saved = !draft.dirty
         })
+        this.invalidateRepositoryCatalog()
+        void this.refresh()
       } catch {
-        this.store.update((draft) => { draft.saving = false; draft.failed = true })
+        if (!this.disposed) this.store.update((draft) => { draft.saving = false; draft.failed = true })
       }
     })
     this.saveTail = task.catch(() => {})
@@ -554,12 +663,12 @@ export class GithubReviewerCardController {
   }
 
   private acceptScope(force = false): void {
-    if (this.disposed) return
-    const snapshot: SettingsScopeSnapshot<ReviewerSettings> = this.scope.getSnapshot()
+    if (this.disposed || this.scope === undefined) return
+    const snapshot: ConfigFormSnapshot<ReviewerSettings> = this.scope.getSnapshot()
     const value = snapshot.value
     this.store.update((draft) => {
-      draft.available = snapshot.status === 'ready' && value !== undefined
-      draft.writable = snapshot.writable
+      draft.form = snapshot.status
+      draft.writable = this.canMutate && snapshot.writable
     })
     if (!force && this.dirty.size > 0) return
     this.draftRevision = undefined

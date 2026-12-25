@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { tmpdir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import type { AgentRegistry, AgentHandle } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent, SessionStore } from '@deepseek-ai/dsh-session'
+import { buildSessionHeader, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionPersistenceRevision, type SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { AgentRunner, sessionKey } from '../src/agent-runner.ts'
+import { AgentRunner, sessionKey, type AgentRunnerDeps } from '../src/agent-runner.ts'
 import type { ResolvedAccountConfig } from '../src/config.ts'
+import { ReviewGuardState } from '../src/github/guard.ts'
 import { StdioMcpHost } from '../src/github/mcp-host.ts'
 import type { McpHost, McpServerConfig, RawMcpTool } from '../src/github/mcp-host.ts'
 import type { PullRequest } from '../src/github/model.ts'
@@ -20,22 +24,28 @@ const pr: PullRequest = {
   body: '',
   htmlUrl: 'u',
   draft: false,
+  changedFiles: 1,
+  additions: 1,
+  deletions: 0,
   head: { sha: 'head-sha', ref: 'feature', repo: { owner: 'forker', name: 'repo' } },
   base: { sha: 'base-sha', ref: 'main', repo: { owner: 'owner', name: 'repo' } },
 }
 
 const account: ResolvedAccountConfig = {
   name: 'reviewer',
+  uiSettings: false,
   appId: '1',
   installationId: '2',
   privateKeyPath: '/unused.pem',
+  personalAccessToken: '',
   baseUrl: 'https://api.github.com',
   webUrl: 'https://github.com',
   pollIntervalMs: 120_000,
   repositories: ['owner/repo'],
-  workspaceDir: '/tmp/ghr-workspace',
+  workspaceDir: tmpdir(),
+  showInWorkspace: false,
   workspaceTitle: 'GithubReviewer',
-  review: { maxToolCalls: 30, toolTimeoutMs: 5000, toolResultLimit: 60000, timeoutMs: 30_000, defaultInstructions: '', models: [] },
+  review: { maxToolCalls: 30, toolTimeoutMs: 5000, toolResultLimit: 60000, timeoutMs: 30_000, defaultInstructions: '', commandAuthorAssociations: ['OWNER'], models: [] },
   mcp: { command: 'github-mcp-server', args: ['stdio'], env: {}, cwd: '' },
 }
 
@@ -58,7 +68,7 @@ function fakeHandle(events: Array<Record<string, unknown>>) {
       get seq() {
         return events.length
       },
-      events: events as unknown as readonly SessionEvent[],
+      readEvents: vi.fn(async (fromSeq = 0, toSeq = events.length) => events.slice(fromSeq, toSeq) as unknown as readonly SessionEvent[]),
     },
     inbox: {},
     status: 'idle',
@@ -81,7 +91,7 @@ function fakeHandle(events: Array<Record<string, unknown>>) {
     handle,
     agent,
     followupMessages,
-    /** The raw mutable event list backing `agent.session.events`. */
+    /** The event log behind the asynchronous range read. */
     events,
     resolveTurn(): void {
       resolveIdle?.()
@@ -149,15 +159,12 @@ interface MakeRunnerOptions {
   /** `llm` service mock used by `review.models` resolution. */
   llm?: { listModels(provider: string): Promise<Array<{ id: string }>> }
   /** Session-title service mock. */
-  sessionTitle?: {
-    get: ReturnType<typeof vi.fn>
-    rename: ReturnType<typeof vi.fn>
-  }
+  sessionTitle?: AgentRunnerDeps['sessionTitle']
   /** Notification after a fresh or resumed reviewer session is live. */
   onSessionReady?: (sessionId: string) => void
 }
 
-function makeRunner(world: World, sessionPersistence?: { listSnapshots: () => Promise<Array<{ header: { id: string } }>> }, options: MakeRunnerOptions = {}) {
+function makeRunner(world: World, sessionPersistence?: Pick<SessionPersistence, 'stat'>, options: MakeRunnerOptions = {}) {
   const hosts: Array<{ token: string; closed: boolean }> = []
   const runner = new AgentRunner({
     accountName: 'reviewer',
@@ -171,7 +178,7 @@ function makeRunner(world: World, sessionPersistence?: { listSnapshots: () => Pr
     ...options.sessionTitle === undefined ? {} : { sessionTitle: options.sessionTitle },
     ...options.onSessionReady === undefined ? {} : { onSessionReady: options.onSessionReady },
     sessions: { flush: vi.fn(async () => true) } as unknown as SessionStore,
-    ...sessionPersistence === undefined ? {} : { sessionPersistence: sessionPersistence as never },
+    ...sessionPersistence === undefined ? {} : { sessionPersistence },
     tokenSource: { token: async () => 'tok' },
     logger: silentLogger(),
     ...(options.hostFactory === null
@@ -213,10 +220,20 @@ describe('AgentRunner agent lifecycle', () => {
     expect(onSessionReady).toHaveBeenNthCalledWith(1, 'github:reviewer:owner:repo:pr:42')
     expect(onSessionReady).toHaveBeenNthCalledWith(2, 'github:reviewer:owner:repo:pr:42')
     expect((world.createOptions[0] as { sessionId: string }).sessionId).toBe('github:reviewer:owner:repo:pr:42')
-    expect((world.createOptions[0] as { meta: { cwd: string } }).meta.cwd).toBe(account.workspaceDir)
+    expect(world.createOptions[0]).toMatchObject({ meta: { cwd: account.workspaceDir, origin: 'side' } })
     expect((world.createOptions[0] as { agentOptions: unknown }).agentOptions).toEqual({ provider: 'deepseek', model: 'deepseek-chat' })
     await runner.dispose()
     expect(world.fakeHandle.handle.dispose).toHaveBeenCalledTimes(1)
+  })
+
+  it('creates an ordinary session only for an explicit workspace opt-in', async () => {
+    const world = makeWorld()
+    const { runner } = makeRunner(world, undefined, { account: { ...account, showInWorkspace: true } })
+    const review = runner.driveReview(pr, { text: 'trusted', source: 'x' }, new AbortController().signal)
+    world.fakeHandle.resolveTurn()
+    await review
+    expect((world.createOptions[0] as { meta: unknown }).meta).toEqual({ cwd: account.workspaceDir })
+    await runner.dispose()
   })
 
   it('pins a uniform session title for each PR, once', async () => {
@@ -314,8 +331,8 @@ describe('AgentRunner agent lifecycle', () => {
 
   it('resumes a persisted PR session instead of creating a fresh one', async () => {
     const world = makeWorld()
-    const sessionId = 'github:reviewer:owner:repo:pr:42'
-    const persistence = { listSnapshots: vi.fn(async () => [{ header: { id: sessionId } }]) }
+    const sessionId = SessionId('github:reviewer:owner:repo:pr:42')
+    const persistence = { stat: vi.fn(async () => ({ header: buildSessionHeader(sessionId), revision: SessionPersistenceRevision('test') })) }
     const onSessionReady = vi.fn()
     const { runner } = makeRunner(world, persistence, { onSessionReady })
     const signal = new AbortController().signal
@@ -324,6 +341,7 @@ describe('AgentRunner agent lifecycle', () => {
     world.fakeHandle.resolveTurn()
     await promise
 
+    expect(persistence.stat).toHaveBeenCalledWith(sessionId, { signal: expect.any(AbortSignal) })
     expect(world.resume).toHaveBeenCalledTimes(1)
     expect(world.create).not.toHaveBeenCalled()
     expect(onSessionReady).toHaveBeenCalledOnce()
@@ -334,7 +352,7 @@ describe('AgentRunner agent lifecycle', () => {
 
   it('creates when persistence knows no such session', async () => {
     const world = makeWorld()
-    const persistence = { listSnapshots: vi.fn(async () => [{ header: { id: 'github:reviewer:other:pr:1' } }]) }
+    const persistence = { stat: vi.fn(async () => undefined) }
     const { runner } = makeRunner(world, persistence)
     const signal = new AbortController().signal
 
@@ -342,6 +360,7 @@ describe('AgentRunner agent lifecycle', () => {
     world.fakeHandle.resolveTurn()
     await promise
 
+    expect(persistence.stat).toHaveBeenCalledWith(sessionKey('reviewer', pr), { signal: expect.any(AbortSignal) })
     expect(world.create).toHaveBeenCalledTimes(1)
     expect(world.resume).not.toHaveBeenCalled()
     await runner.dispose()
@@ -385,7 +404,7 @@ describe('AgentRunner setup world', () => {
     runner.slot.current = {
       pr,
       flow: 'review',
-      state: { submittedComment: false, writeAttempted: false, pendingReviewCreated: false, inlineCommentsAttempted: 0, inlineCommentsAdded: 0, submitAttempted: false, toolCallsExecuted: 0 },
+      state: new ReviewGuardState(),
       instructions: { text: 'Check security first.', source: 'x' },
       host: {} as McpHost,
     }
@@ -437,6 +456,27 @@ describe('AgentRunner turn outcomes', () => {
     )
     world.fakeHandle.resolveTurn()
     expect(await promise).toBe('The login flow.')
+    await runner.dispose()
+  })
+
+  it('does not include later session input arriving during async cleanup in the GitHub reply', async () => {
+    const world = makeWorld()
+    const events = world.fakeHandle.events
+    const message = (text: string) => ({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } })
+    const { runner } = makeRunner(world, undefined, {
+      hostFactory: async () => ({
+        listTools: async () => rawTools,
+        call: async () => ({ content: 'ok', isError: false }),
+        // Discovery closes a host before the turn; only the per-turn close appends these events.
+        close: async () => { if (events.length) events.push({ type: 'turn/start' }, message('Unrelated reply.')) },
+      }),
+    })
+    const chat = runner.driveChat(pr, 'what changed?', new AbortController().signal)
+    await vi.waitFor(() => expect(runner.slot.current).toBeDefined())
+    events.push({ type: 'turn/start' }, message('The login flow.'))
+    world.fakeHandle.resolveTurn()
+    expect(await chat).toBe('The login flow.')
+    expect(world.fakeHandle.agent.session.readEvents).toHaveBeenCalledWith(0, 2)
     await runner.dispose()
   })
 
