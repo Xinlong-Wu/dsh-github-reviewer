@@ -64,6 +64,19 @@ export interface ReviewConfig {
   models: ReviewModel[]
 }
 
+/** A Config field is a live Loader reference when it is declared volatile. */
+type ConfigValue<T> = T | { readonly get: () => T }
+
+interface ConfigReview {
+  maxToolCalls: ConfigValue<number>
+  toolTimeoutMs: ConfigValue<number>
+  toolResultLimit: ConfigValue<number>
+  timeoutMs: ConfigValue<number>
+  defaultInstructions: ConfigValue<string>
+  commandAuthorAssociations: ConfigValue<string[]>
+  models: ConfigValue<ReviewModel[]>
+}
+
 /** Per-review GitHub MCP server spawn parameters, fully resolved after normalization. */
 export interface McpConfig {
   command: string
@@ -78,6 +91,8 @@ export interface Config {
   name?: string
   /** Register the optional Web settings namespace; defaults to true. Extra instances must disable it. */
   uiSettings?: boolean
+  /** Opt in to registering a DSH workspace and listing new PRs as ordinary sessions. */
+  showInWorkspace?: boolean
   appId: string
   installationId: string
   privateKeyPath: string
@@ -89,20 +104,17 @@ export interface Config {
   personalAccessToken: string
   baseUrl: string
   webUrl: string
-  pollIntervalMs: number
-  repositories: string[]
+  pollIntervalMs: ConfigValue<number>
+  repositories: ConfigValue<string[]>
   /**
-   * Directory that hosts this account's review-agent sessions. Registered as a
-   * harness workspace (titled {@link DEFAULT_WORKSPACE_TITLE}) when the
-   * deployment mounts `@deepseek-ai/dsh-workspace` and its `workspaceRegistry`
-   * service, so PR sessions group there instead of the ungrouped bucket. Defaults to
-   * `$DSH_HOME/github-reviewer/<name>`.
+   * Review-agent working directory, independent of sidebar visibility.
+   * Defaults to `$DSH_HOME/github-reviewer/<name>`.
    */
-  workspaceDir?: string
+  workspaceDir?: ConfigValue<string>
   /** Display title of the harness workspace created for this account. */
-  workspaceTitle?: string
+  workspaceTitle?: ConfigValue<string>
   /** Optional; defaults are materialized by {@link normalizeAccountConfig}. */
-  review?: ReviewConfig
+  review?: ConfigReview
   /** Optional; the command and args are required for review operation. */
   mcp?: McpConfig
 }
@@ -111,6 +123,7 @@ export interface Config {
 export interface ResolvedAccountConfig {
   name: string
   uiSettings: boolean
+  showInWorkspace: boolean
   appId: string
   installationId: string
   privateKeyPath: string
@@ -131,23 +144,14 @@ const ReviewModelEntry = z.object({
 })
 
 const Review = z.object({
-  maxToolCalls: z.number().min(1).default(DEFAULT_MAX_TOOL_CALLS),
-  toolTimeoutMs: z.number().min(1).default(DEFAULT_TOOL_TIMEOUT_MS),
-  toolResultLimit: z.number().min(1).default(DEFAULT_TOOL_RESULT_LIMIT),
-  timeoutMs: z.number().min(1).default(DEFAULT_REVIEW_TIMEOUT_MS),
-  defaultInstructions: z.string().default(''),
-  commandAuthorAssociations: z.array(z.string()).default([...DEFAULT_COMMAND_AUTHOR_ASSOCIATIONS]),
-  models: z.array(ReviewModelEntry).default([]),
+  maxToolCalls: z.number().min(1).default(DEFAULT_MAX_TOOL_CALLS).volatile(),
+  toolTimeoutMs: z.number().min(1).default(DEFAULT_TOOL_TIMEOUT_MS).volatile(),
+  toolResultLimit: z.number().min(1).default(DEFAULT_TOOL_RESULT_LIMIT).volatile(),
+  timeoutMs: z.number().min(1).default(DEFAULT_REVIEW_TIMEOUT_MS).volatile(),
+  defaultInstructions: z.string().default('').volatile(),
+  commandAuthorAssociations: z.array(z.string()).default([...DEFAULT_COMMAND_AUTHOR_ASSOCIATIONS]).volatile(),
+  models: z.array(ReviewModelEntry).default([]).volatile(),
 })
-
-/** Settings schema intentionally excluding account identity, authentication, URLs, and MCP process configuration. */
-export const ReviewerSettingsSchema = z.object({
-  pollIntervalMs: z.number().min(1000).default(DEFAULT_POLL_INTERVAL_MS),
-  repositories: z.array(z.string()).default([]),
-  workspaceDir: z.string().default(''),
-  workspaceTitle: z.string().default(DEFAULT_WORKSPACE_TITLE),
-  review: Review,
-}) as unknown as z<ReviewerSettings>
 
 const Mcp = z.object({
   command: z.string().default(''),
@@ -160,19 +164,28 @@ const Mcp = z.object({
 export const Config = z.object({
   name: z.string().default(DEFAULT_ACCOUNT_NAME),
   uiSettings: z.boolean().default(true),
+  showInWorkspace: z.boolean().default(false),
   appId: z.string().default(''),
   installationId: z.string().default(''),
   privateKeyPath: z.string().default(''),
   personalAccessToken: z.string().role('secret').default(''),
   baseUrl: z.string().default(DEFAULT_BASE_URL),
   webUrl: z.string().default(DEFAULT_WEB_URL),
-  pollIntervalMs: z.number().min(1000).default(DEFAULT_POLL_INTERVAL_MS),
-  repositories: z.array(z.string()).default([]),
-  workspaceDir: z.string().default(''),
-  workspaceTitle: z.string().default(DEFAULT_WORKSPACE_TITLE),
+  pollIntervalMs: z.number().min(1000).default(DEFAULT_POLL_INTERVAL_MS).volatile(),
+  repositories: z.array(z.string()).default([]).volatile(),
+  workspaceDir: z.string().default('').volatile(),
+  workspaceTitle: z.string().default(DEFAULT_WORKSPACE_TITLE).volatile(),
   review: Review,
   mcp: Mcp,
 }) as unknown as z<Config>
+
+function readConfigValue<T>(value: T | { readonly get: () => T } | undefined, fallback: T): T {
+  if (value === undefined) return fallback
+  if (typeof value === 'object' && value !== null && 'get' in value && typeof value.get === 'function') {
+    return (value as { readonly get: () => T }).get()
+  }
+  return value as T
+}
 
 /**
  * Normalize one account config: trim strings, resolve the account name,
@@ -183,9 +196,20 @@ export const Config = z.object({
  */
 export function normalizeAccountConfig(account: Config): ResolvedAccountConfig {
   const name = (account.name ?? DEFAULT_ACCOUNT_NAME).trim() || DEFAULT_ACCOUNT_NAME
+  const rawRepositories = readConfigValue(account.repositories, [])
+  const rawWorkspaceDir = readConfigValue(account.workspaceDir, '')
+  const rawWorkspaceTitle = readConfigValue(account.workspaceTitle, DEFAULT_WORKSPACE_TITLE)
+  const rawReview = account.review
+  const rawMaxToolCalls = readConfigValue(rawReview?.maxToolCalls, DEFAULT_MAX_TOOL_CALLS)
+  const rawToolTimeoutMs = readConfigValue(rawReview?.toolTimeoutMs, DEFAULT_TOOL_TIMEOUT_MS)
+  const rawToolResultLimit = readConfigValue(rawReview?.toolResultLimit, DEFAULT_TOOL_RESULT_LIMIT)
+  const rawTimeoutMs = readConfigValue(rawReview?.timeoutMs, DEFAULT_REVIEW_TIMEOUT_MS)
+  const rawDefaultInstructions = readConfigValue(rawReview?.defaultInstructions, '')
+  const rawCommandAuthorAssociations = readConfigValue(rawReview?.commandAuthorAssociations, DEFAULT_COMMAND_AUTHOR_ASSOCIATIONS)
+  const rawModels = readConfigValue(rawReview?.models, [])
   const repositories: string[] = []
   const seen = new Set<string>()
-  for (const raw of account.repositories) {
+  for (const raw of rawRepositories) {
     const parsed = parseRepository(raw)
     const value = parsed === undefined ? raw.trim() : `${parsed.owner}/${parsed.name}`
     if (value === '') continue
@@ -204,26 +228,27 @@ export function normalizeAccountConfig(account: Config): ResolvedAccountConfig {
   return {
     name,
     uiSettings: account.uiSettings ?? true,
+    showInWorkspace: account.showInWorkspace === true,
     appId: account.appId.trim(),
     installationId: account.installationId.trim(),
     privateKeyPath: account.privateKeyPath.trim(),
     personalAccessToken: (account.personalAccessToken ?? '').trim(),
     baseUrl: account.baseUrl.trim().replace(/\/+$/, ''),
     webUrl: account.webUrl.trim().replace(/\/+$/, ''),
-    pollIntervalMs: account.pollIntervalMs,
+    pollIntervalMs: readConfigValue(account.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS),
     repositories,
-    workspaceDir: resolveWorkspaceDir(account.workspaceDir?.trim() ?? '', name),
-    workspaceTitle: (account.workspaceTitle ?? DEFAULT_WORKSPACE_TITLE).trim() || DEFAULT_WORKSPACE_TITLE,
+    workspaceDir: resolveWorkspaceDir(rawWorkspaceDir.trim(), name),
+    workspaceTitle: rawWorkspaceTitle.trim() || DEFAULT_WORKSPACE_TITLE,
     review: {
-      maxToolCalls: account.review?.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS,
-      toolTimeoutMs: account.review?.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS,
-      toolResultLimit: account.review?.toolResultLimit ?? DEFAULT_TOOL_RESULT_LIMIT,
-      timeoutMs: account.review?.timeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS,
-      defaultInstructions: (account.review?.defaultInstructions ?? '').trim(),
-      commandAuthorAssociations: (account.review?.commandAuthorAssociations ?? DEFAULT_COMMAND_AUTHOR_ASSOCIATIONS)
+      maxToolCalls: rawMaxToolCalls,
+      toolTimeoutMs: rawToolTimeoutMs,
+      toolResultLimit: rawToolResultLimit,
+      timeoutMs: rawTimeoutMs,
+      defaultInstructions: rawDefaultInstructions.trim(),
+      commandAuthorAssociations: rawCommandAuthorAssociations
         .map(value => value.trim().toUpperCase())
         .filter(value => value !== ''),
-      models: (account.review?.models ?? [])
+      models: rawModels
         .map(model => ({ provider: model.provider.trim(), model: model.model.trim() }))
         .filter(model => model.provider !== '' && model.model !== ''),
     },
@@ -287,9 +312,12 @@ function resolveWorkspaceDir(configured: string, name: string): string {
   return join(home, 'github-reviewer', name)
 }
 
+/** A required deployment field is not supplied yet (as opposed to a bad value). */
+export class MissingRuntimeConfiguration extends Error {}
+
 /**
- * Validate one account for review operation. Misconfiguration throws here at
- * plugin load, never silently skips a repo or account.
+ * Validate one account for review operation. Check malformed values before
+ * absent ones so an incomplete installation cannot mask configuration errors.
  * @param name - account name, for diagnostics.
  * @param account - normalized account config.
  */
@@ -304,20 +332,21 @@ export function validateAccountRuntime(name: string, account: ResolvedAccountCon
         + '(appId/installationId/privateKeyPath) are mutually exclusive; configure exactly one auth mode',
       )
     }
-  } else {
-    if (account.appId === '') throw new Error(`github-reviewer.${name}.appId is required`)
-    if (account.installationId === '') throw new Error(`github-reviewer.${name}.installationId is required`)
-    if (account.privateKeyPath === '') throw new Error(`github-reviewer.${name}.privateKeyPath is required`)
   }
   for (const repo of account.repositories) {
     if (parseRepository(repo) === undefined) {
-      throw new Error(`github-reviewer.${name}.repositories entry "${repo}" must be owner/repo`)
+      throw new Error(`github-reviewer.${name}.repositories entry must be owner/repo`)
     }
   }
-  if (account.mcp.command === '') throw new Error(`github-reviewer.${name}.mcp.command is required`)
-  if (account.mcp.args.length === 0) throw new Error(`github-reviewer.${name}.mcp.args is required`)
   validateHttpUrl(name, 'baseUrl', account.baseUrl, false)
   validateHttpUrl(name, 'webUrl', account.webUrl, true)
+  if (account.personalAccessToken === '') {
+    for (const field of ['appId', 'installationId', 'privateKeyPath'] as const) {
+      if (account[field] === '') throw new MissingRuntimeConfiguration(`github-reviewer.${name}.${field} is required`)
+    }
+  }
+  if (account.mcp.command === '') throw new MissingRuntimeConfiguration(`github-reviewer.${name}.mcp.command is required`)
+  if (account.mcp.args.length === 0) throw new MissingRuntimeConfiguration(`github-reviewer.${name}.mcp.args is required`)
 }
 
 /** Assert a config URL is http(s); `allowEmpty` permits the empty string (feature disabled). */
@@ -330,9 +359,9 @@ function validateHttpUrl(name: string, field: string, value: string, allowEmpty:
   try {
     url = new URL(value)
   } catch {
-    throw new Error(`github-reviewer.${name}.${field} is not a valid URL: ${value}`)
+    throw new Error(`github-reviewer.${name}.${field} is not a valid URL`)
   }
   if (url.protocol !== 'https:' && url.protocol !== 'http:') {
-    throw new Error(`github-reviewer.${name}.${field} must be http(s): ${value}`)
+    throw new Error(`github-reviewer.${name}.${field} must be http(s)`)
   }
 }

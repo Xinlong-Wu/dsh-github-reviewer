@@ -8,10 +8,11 @@
  * @module
  */
 
+import { mkdir } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type { AgentHandle, AgentRegistry, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { SessionEvent, SessionStore } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionLogOffset, SessionStore } from '@deepseek-ai/dsh-session'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-system-prompt'
@@ -19,6 +20,7 @@ import type {} from '@deepseek-ai/dsh-tools'
 import type { ResolvedAccountConfig } from './config.ts'
 import type { TokenSource } from './github/auth.ts'
 import { buildGuardedToolDefinitions, ReviewGuardState } from './github/guard.ts'
+import type { ReviewContext } from './github/guard.ts'
 import type { TurnSlot } from './github/guard.ts'
 import { StdioMcpHost } from './github/mcp-host.ts'
 import type { McpHost, RawMcpTool } from './github/mcp-host.ts'
@@ -51,11 +53,11 @@ export interface AgentRunnerDeps {
    * automatic generation never overrides it).
    */
   sessionTitle?: {
-    get(session: { id: string; events: readonly unknown[] }): { title?: string } | undefined
-    rename(session: { id: string; events: readonly unknown[] }, title: string): unknown
+    get(session: Session): { title?: string } | undefined
+    rename(session: Session, title: string): unknown
   }
   /** Durable session storage; absent in compositions without a persistence provider. */
-  sessionPersistence?: SessionPersistence
+  sessionPersistence?: Pick<SessionPersistence, 'stat'>
   /** Non-blocking notification after one reviewer session is live or resumed. */
   onSessionReady?: (sessionId: SessionId) => void
   tokenSource: TokenSource
@@ -70,6 +72,8 @@ export interface ReviewTurnOutcome {
   submitted: boolean
   /** The turn's final assistant text, for logs. */
   text: string
+  skipped?: { scope: 'current' | 'pr'; reason: string }
+  replies?: number
 }
 
 /** Stable session key for one PR: account-scoped, repo and PR number based. */
@@ -78,11 +82,10 @@ export function sessionKey(accountName: string, pr: PullRequest): string {
 }
 
 /** Aggregate the last assistant text within one owned interval. */
-function summarizeInterval(events: readonly SessionEvent[], firstSeq: number): string {
+function summarizeInterval(events: readonly SessionEvent[]): string {
   let started = false
   let text = ''
   for (const event of events) {
-    if (event.seq < firstSeq) continue
     if (event.type === 'turn/start') {
       started = true
       continue
@@ -124,8 +127,8 @@ export class AgentRunner {
    * @param signal - cancellation for agent creation and the turn deadline.
    * @returns the submission outcome and the turn's final text.
    */
-  async driveReview(pr: PullRequest, instructions: ReviewInstructions, signal: AbortSignal): Promise<ReviewTurnOutcome> {
-    return this.enqueueTurn(() => this.driveTurn(pr, 'review', buildReviewUserPrompt(pr), instructions, signal))
+  async driveReview(pr: PullRequest, instructions: ReviewInstructions, signal: AbortSignal, context?: ReviewContext): Promise<ReviewTurnOutcome> {
+    return this.enqueueTurn(() => this.driveTurn(pr, 'review', buildReviewUserPrompt(pr), instructions, signal, context))
   }
 
   /**
@@ -173,6 +176,7 @@ export class AgentRunner {
     userText: string,
     instructions: ReviewInstructions | undefined,
     signal: AbortSignal,
+    review?: ReviewContext,
   ): Promise<ReviewTurnOutcome> {
     const turnSignal = AbortSignal.any([signal, this.abortController.signal])
     // The deadline covers the whole turn, including agent creation and the MCP handshake.
@@ -183,7 +187,8 @@ export class AgentRunner {
     deadline.unref()
     let host: McpHost | undefined
     const state = new ReviewGuardState()
-    let firstSeq = 0
+    let firstSeq: SessionLogOffset
+    let endSeq: SessionLogOffset
     try {
       const handle = await this.ensureAgent(pr, turnSignal)
       agent = handle.agent
@@ -192,13 +197,15 @@ export class AgentRunner {
       const token = await this.deps.tokenSource.token(turnSignal)
       host = await this.connectHost(token, turnSignal)
       firstSeq = agent.session.seq
-      this.slot.current = { pr, flow, state, host, ...instructions === undefined ? {} : { instructions } }
+      this.slot.current = { pr, flow, state, host, signal: turnSignal, ...review === undefined ? {} : { review }, ...instructions === undefined ? {} : { instructions } }
       this.deps.logger.debug(`using shared github pr session repo=${pr.base.repo.owner}/${pr.base.repo.name} number=${pr.number} flow=${flow}`)
       agent.followup(createUserMessage({
         content: [{ type: 'text', text: userText }],
         source: { kind: 'user' },
       }))
       await agent.whenIdle()
+      // The shared session may accept other input while the MCP host closes or storage flushes.
+      endSeq = agent.session.seq
     } finally {
       clearTimeout(deadline)
       turnSignal.removeEventListener('abort', cancelAgent)
@@ -207,8 +214,10 @@ export class AgentRunner {
     }
     if (agent === undefined) throw new Error('unreachable: turn ended without an agent')
     await this.deps.sessions.flush(agent.session)
-    const text = summarizeInterval(agent.session.events, firstSeq)
-    return { submitted: state.submittedComment, text }
+    const text = summarizeInterval(await agent.session.readEvents(firstSeq, endSeq))
+    return { submitted: state.submittedComment, text,
+      ...(state.replies > 0 ? { replies: state.replies } : {}),
+      ...state.skipped === undefined ? {} : { skipped: state.skipped } }
   }
 
   /**
@@ -216,7 +225,7 @@ export class AgentRunner {
    * through the session-title service, so automatic generation never replaces
    * it; already-titled sessions (e.g. resumed from persistence) are skipped.
    */
-  private renameSession(session: { id: string; events: readonly unknown[] }, pr: PullRequest): void {
+  private renameSession(session: Session, pr: PullRequest): void {
     const service = this.deps.sessionTitle
     if (service === undefined) return
     const title = `Review ${fullName(pr.base.repo)} PR ${pr.number}`
@@ -269,29 +278,24 @@ export class AgentRunner {
       for (const definition of definitions) agentCtx.tools.register(definition)
     }
 
-    let handle: AgentHandle
-    const persistence = this.deps.sessionPersistence
-    if (persistence !== undefined) {
-      const snapshots = await persistence.listSnapshots(signal)
-      const exists = snapshots.some(snapshot => snapshot.header.id === sessionId)
-      handle = exists
-        ? await this.deps.agents.resume({ resumeSessionId: sessionId, agentOptions, setup, signal })
-        : await this.deps.agents.create({
-          sessionId,
-          meta: { cwd: this.deps.account.workspaceDir },
-          agentOptions,
-          setup,
-          signal,
-        })
-    } else {
-      handle = await this.deps.agents.create({
+    const stored = await this.deps.sessionPersistence?.stat(sessionId, { signal })
+    const { workspaceDir, showInWorkspace } = this.deps.account
+    if (stored === undefined) {
+      // Keep a real cwd for cold session discovery without registering it as a workspace.
+      await mkdir(workspaceDir, { recursive: true })
+      signal.throwIfAborted()
+    }
+    const handle = stored !== undefined
+      ? await this.deps.agents.resume({ resumeSessionId: sessionId, agentOptions, setup, signal })
+      : await this.deps.agents.create({
         sessionId,
-        meta: { cwd: this.deps.account.workspaceDir },
+        // DSH keeps side conversations in the catalog but omits them from
+        // grouped and flat navigation. Never rewrite a resumed session's header.
+        meta: showInWorkspace ? { cwd: workspaceDir } : { cwd: workspaceDir, origin: 'side' },
         agentOptions,
         setup,
         signal,
       })
-    }
     this.handles.set(key, handle)
     this.deps.onSessionReady?.(sessionId)
     return handle

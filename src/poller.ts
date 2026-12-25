@@ -12,7 +12,6 @@ import type { TokenSource } from './github/auth.ts'
 import type { GitHubClient } from './github/client.ts'
 import { GitHubRateLimitError } from './github/client.ts'
 import {
-  CURSOR_STATUS_MISSING_INSTRUCTIONS,
   CURSOR_STATUS_REVIEWED,
   commentCheckSince,
   cursorKey,
@@ -20,15 +19,21 @@ import {
   markCursor,
   markReviewFailure,
   markReviewing,
+  markSkipped,
+  clearSkip,
   recordProcessedComment,
   reviewBackoffActive,
   shouldProcessCursor,
 } from './github/cursor.ts'
 import type { CursorState } from './github/cursor.ts'
+import type { ReviewContext } from './github/guard.ts'
+import { parseReviewerSessionKey } from './session-key.ts'
+import type { ReviewOutcomes } from './repository-catalog-contract.ts'
 import type { PullRequest, ReviewInstructions } from './github/model.ts'
 import { fullName, parseRepository, shortSHA } from './github/model.ts'
 import { sanitizeReviewPromptText } from './github/sanitizer.ts'
 import { parseCommentCommand } from './github/commands.ts'
+import { DEFAULT_REVIEW_INSTRUCTIONS } from './default-instructions.ts'
 import type { CursorStore } from './cursor-store.ts'
 import type { PollLogger } from './logger.ts'
 
@@ -42,7 +47,7 @@ export type { PollLogger } from './logger.ts'
 /** One review/chat driver: drives turns through the harness agent loop. */
 export interface ReviewDriver {
   /** Drive one review turn; resolves with submission outcome and final text. */
-  driveReview(pr: PullRequest, instructions: ReviewInstructions, signal: AbortSignal): Promise<{ submitted: boolean; text: string }>
+  driveReview(pr: PullRequest, instructions: ReviewInstructions, signal: AbortSignal, context?: ReviewContext): Promise<{ submitted: boolean; text: string; skipped?: { scope: 'current'|'pr'; reason: string }; replies?: number }>
   /** Drive one chat turn; resolves with the reply text. */
   driveChat(pr: PullRequest, message: string, signal: AbortSignal): Promise<string>
   /** Dispose every live PR agent. */
@@ -94,6 +99,22 @@ export class AccountPoller {
   /** Logger shorthand. */
   private get logger(): PollLogger {
     return this.deps.logger
+  }
+
+  async outcomes(sessionIds: readonly string[]): Promise<ReviewOutcomes> {
+    const state = await this.deps.store.load()
+    const items = sessionIds.flatMap(sessionId => {
+      const parsed = parseReviewerSessionKey(sessionId)
+      if (!parsed || parsed.account !== this.deps.accountName) return []
+      const entry = state.prs[`${parsed.repository}#${parsed.number}`]
+      if (!entry) return [{ sessionId, state: 'uncertain' as const }]
+      const status: import('./repository-catalog-contract.ts').ReviewOutcomeState = entry.status === 'skipped'
+        ? (entry.skipScope === 'pr' ? 'paused' : 'skipped')
+        : entry.status === 'reviewed' ? 'reviewed'
+        : entry.status === 'reviewing' ? 'reviewing' : entry.lastFailedAt ? 'failed' : 'uncertain'
+      return [{ sessionId, state: status, ...(entry.skipReason ? { reason: entry.skipReason } : {}), ...(entry.updatedAt ? { updatedAt: entry.updatedAt } : {}) }]
+    })
+    return { items }
   }
 
   /**
@@ -182,14 +203,15 @@ export class AccountPoller {
               `github review backing off repo=${fullName(pr.base.repo)} number=${pr.number} head=${shortSHA(pr.head.sha)} failures=${entry?.failCount ?? 0}`,
             )
           } else {
-            await this.executeReview(state, pr, signal)
+            if (entry?.skipScope === 'current') {
+              clearSkip(state, pr)
+              await this.deps.store.save(state)
+            }
+            await this.executeReview(state, pr, signal, false)
           }
           continue
         }
         // Phase 2: comment commands on already-processed PRs.
-        const entry = state.prs[cursorKey(pr)]
-        if (entry === undefined) continue
-        if (entry.status !== CURSOR_STATUS_REVIEWED && entry.status !== CURSOR_STATUS_MISSING_INSTRUCTIONS) continue
         try {
           await this.pollComments(state, pr, signal)
         } catch (error) {
@@ -220,68 +242,64 @@ export class AccountPoller {
   }
 
   /**
-   * Resolve trusted review instructions with the config default fallback.
-   * Three outcomes: `ok` (instructions found or defaulted), `missing`
-   * (no file and no default — safe to record in the cursor), and `error`
-   * (transient API failure — must NOT be recorded, so the next tick retries).
+   * Fall back only when the file is missing. A transient read error leaves
+   * the cursor untouched so the next tick can retry the repository file.
    */
   private async reviewInstructions(
     pr: PullRequest,
     signal: AbortSignal,
-  ): Promise<{ kind: 'ok'; instructions: ReviewInstructions } | { kind: 'missing' } | { kind: 'error' }> {
+  ): Promise<ReviewInstructions | undefined> {
     try {
       const outcome = await this.deps.client.reviewInstructions(pr, signal)
-      if (outcome.ok && outcome.instructions !== undefined) return { kind: 'ok', instructions: outcome.instructions }
+      if (outcome.ok && outcome.instructions !== undefined) return outcome.instructions
     } catch (error) {
       this.logger.warn(`read github review instructions failed repo=${fullName(pr.base.repo)} number=${pr.number} head=${shortSHA(pr.head.sha)}: ${String(error)}`)
-      return { kind: 'error' }
+      return undefined
     }
-    const fallback = this.deps.account.review.defaultInstructions
-    if (fallback === '') {
-      this.logger.warn(`missing github review instructions repo=${fullName(pr.base.repo)} number=${pr.number} head=${shortSHA(pr.head.sha)}`)
-      return { kind: 'missing' }
-    }
-    this.logger.warn(
-      `falling back to config default_instructions account=${this.deps.accountName} repo=${fullName(pr.base.repo)} number=${pr.number} head=${shortSHA(pr.head.sha)}`,
-    )
-    return {
-      kind: 'ok',
-      instructions: {
-        text: fallback,
-        source: `config:github-reviewer.${this.deps.accountName}.review.defaultInstructions`,
-      },
-    }
+    const fallback = this.deps.account.review.defaultInstructions.trim()
+    return fallback
+      ? { text: fallback, source: `config:github-reviewer.${this.deps.accountName}.review.defaultInstructions` }
+      : { text: DEFAULT_REVIEW_INSTRUCTIONS, source: 'built-in:default-review-instructions' }
   }
 
   /**
-   * Run one review for a PR and advance the cursor. Terminal outcomes are
-   * recorded: a submitted COMMENT review marks the PR reviewed, missing
-   * instructions mark it accordingly, and failures are recorded with backoff
+   * Run one review for a PR and advance the cursor. A submitted COMMENT
+   * review marks the PR reviewed; legacy missing-instructions entries are
+   * migrated by the built-in fallback. Failures are recorded with backoff
    * state so the next ticks retry with increasing delay. Transient
    * instruction-read errors leave the cursor untouched.
    */
-  private async executeReview(state: CursorState, pr: PullRequest, signal: AbortSignal): Promise<void> {
-    const resolved = await this.reviewInstructions(pr, signal)
-    if (resolved.kind === 'error') return
-    if (resolved.kind === 'missing') {
-      markCursor(state, pr, CURSOR_STATUS_MISSING_INSTRUCTIONS, new Date())
-      await this.deps.store.save(state)
+  private async executeReview(state: CursorState, pr: PullRequest, signal: AbortSignal, manual: boolean): Promise<void> {
+    const instructions = await this.reviewInstructions(pr, signal)
+    if (instructions === undefined || signal.aborted) return
+    const discussionClient = this.deps.client.discussion(pr, signal)
+    let discussion: import('./github/discussion.ts').DiscussionSnapshot
+    try { discussion = await discussionClient.snapshot() } catch (error) {
+      this.logger.warn(`github discussion read failed repo=${fullName(pr.base.repo)} number=${pr.number}: ${String(error)}`)
       return
     }
-    const instructions = resolved.instructions
+    const context: ReviewContext = {
+      manual, discussion, resultLimit: this.deps.account.review.toolResultLimit,
+      assertHead: abort => this.deps.client.assertReviewHead(pr, abort),
+      reply: async (threadId, body, abort) => {
+        const thread = await discussionClient.readThread(threadId)
+        if (thread.isResolved || thread.isOutdated) throw new Error('thread is resolved or outdated')
+        await this.deps.client.createReviewCommentReply(pr.base.repo, pr.number, thread.rootCommentId, body, abort)
+      },
+    }
     // Persist the in-review marker before driving the turn: a live process
     // never observes it mid-review (ticks are serialized), so finding
     // `reviewing` after a restart means the last review was interrupted and
     // must be continued (the PR's persisted session resumes the remaining work).
     markReviewing(state, pr, new Date())
     await this.deps.store.save(state)
-    let outcome: { submitted: boolean; text: string }
+    let outcome: { submitted: boolean; text: string; skipped?: { scope: 'current' | 'pr'; reason: string }; replies?: number }
     try {
       this.logger.info(
         `starting github review repo=${fullName(pr.base.repo)} number=${pr.number} head=${shortSHA(pr.head.sha)}`
         + ` instructions_source=${instructions.source}`,
       )
-      outcome = await this.deps.driver.driveReview(pr, instructions, signal)
+      outcome = await this.deps.driver.driveReview(pr, instructions, signal, context)
     } catch (error) {
       this.logger.warn(`github review failed repo=${fullName(pr.base.repo)} number=${pr.number} head=${shortSHA(pr.head.sha)}: ${String(error)}`)
       markReviewFailure(state, pr, new Date())
@@ -292,7 +310,12 @@ export class AccountPoller {
       `github review handler finished repo=${fullName(pr.base.repo)} number=${pr.number} head=${shortSHA(pr.head.sha)}`
       + ` text_len=${outcome.text.length} submitted=${outcome.submitted}`,
     )
-    if (!outcome.submitted) {
+    if (outcome.skipped) {
+      markSkipped(state, pr, outcome.skipped.scope, outcome.skipped.reason, new Date())
+      await this.deps.store.save(state)
+      return
+    }
+    if (!outcome.submitted && (outcome.replies ?? 0) === 0) {
       this.logger.warn(`github review completed without COMMENT submission repo=${fullName(pr.base.repo)} number=${pr.number} head=${shortSHA(pr.head.sha)}`)
       markReviewFailure(state, pr, new Date())
       await this.deps.store.save(state)
@@ -370,7 +393,9 @@ export class AccountPoller {
         switch (command.type) {
           case 'review': {
             this.logger.info(`github re-review triggered by comment repo=${fullName(pr.base.repo)} number=${pr.number} comment_id=${event.id} user=${event.user.login}`)
-            await this.executeReview(state, pr, signal)
+            clearSkip(state, pr)
+            await this.deps.store.save(state)
+            await this.executeReview(state, pr, signal, true)
             break
           }
           case 'bot': {

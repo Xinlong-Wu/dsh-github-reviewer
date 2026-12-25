@@ -1,5 +1,5 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { IconChevronDownOutline14 } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useEffect, useId, useMemo, useRef, useState, type Ref } from 'react'
+import { IconChevronDownOutline14 } from './icons.tsx'
 
 export interface RepositoryComboboxProps {
   label: string
@@ -8,6 +8,7 @@ export interface RepositoryComboboxProps {
   disabled: boolean
   invalid: boolean
   describedBy: string
+  inputRef?: Ref<HTMLInputElement>
   onChange(value: string): void
   onLoad(): void
 }
@@ -51,6 +52,7 @@ export function RepositoryCombobox(props: RepositoryComboboxProps) {
       <label htmlFor={`${id}-input`}>{props.label}</label>
       <span className="ghr-combobox">
         <input
+          ref={props.inputRef}
           id={`${id}-input`}
           type="text"
           role="combobox"

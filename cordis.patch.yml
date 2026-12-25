@@ -1,7 +1,7 @@
 # dsh-github-reviewer bundle layer.
-# Installation registers one enabled default instance. Override this row in the
-# profile's cordis.patch.yml with credentials, repositories, and MCP configuration
-# before the next restart; insert additional rows for additional accounts.
+# The default instance provides the sidebar even before the worker is set up.
+# Configure GitHub auth and MCP on the Host before enabling repository polling.
+# Additional account rows use distinct names and uiSettings: false.
 
 - insert:
     - id: github-reviewer

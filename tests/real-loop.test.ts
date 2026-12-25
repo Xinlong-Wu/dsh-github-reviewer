@@ -1,13 +1,12 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { tmpdir } from 'node:os'
+import { deriveGroups, visibleSessionIds } from '@deepseek-ai/dsh-client-ui-workspace/src/client/tree.ts'
+import { parseReviewerSessionKey } from '../src/session-key.ts'
 import { Context } from '@deepseek-ai/cordis'
-import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
-import AgentRegistry from '@deepseek-ai/dsh-agent'
-import SessionStore from '@deepseek-ai/dsh-session'
-import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import LlmRuntime, { CallId, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { ToolCallId, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { AgentRunner } from '../src/agent-runner.ts'
 import type { ResolvedAccountConfig } from '../src/config.ts'
 import type { McpHost, RawMcpTool } from '../src/github/mcp-host.ts'
@@ -29,16 +28,19 @@ const pr: PullRequest = {
 
 const account: ResolvedAccountConfig = {
   name: 'reviewer',
+  uiSettings: false,
   appId: '1',
   installationId: '2',
   privateKeyPath: '/unused.pem',
+  personalAccessToken: '',
   baseUrl: 'https://api.github.com',
   webUrl: 'https://github.com',
   pollIntervalMs: 120_000,
   repositories: ['owner/repo'],
-  workspaceDir: '/tmp/ghr-workspace',
+  workspaceDir: tmpdir(),
+  showInWorkspace: false,
   workspaceTitle: 'GithubReviewer',
-  review: { maxToolCalls: 30, toolTimeoutMs: 5000, toolResultLimit: 60000, timeoutMs: 60_000, defaultInstructions: '', models: [] },
+  review: { maxToolCalls: 30, toolTimeoutMs: 5000, toolResultLimit: 60000, timeoutMs: 60_000, defaultInstructions: '', commandAuthorAssociations: ['OWNER'], models: [] },
   mcp: { command: 'github-mcp-server', args: ['stdio'], env: {}, cwd: '' },
 }
 
@@ -51,8 +53,8 @@ const rawTools: RawMcpTool[] = [
 
 const toolCallChunks = (index: number, id: string, name: string, argumentsText: string): StreamChunk[] => [
   { type: 'block-start', index, blockType: 'tool-call' },
-  { type: 'tool-call-delta', index, id: CallId(id), name, argumentsDelta: argumentsText },
-  { type: 'block-end', index, block: { type: 'tool-call', id: CallId(id), name, arguments: argumentsText } },
+  { type: 'tool-call-delta', index, id: ToolCallId(id), name, argumentsDelta: argumentsText },
+  { type: 'block-end', index, block: { type: 'tool-call', id: ToolCallId(id), name, arguments: argumentsText } },
 ]
 
 const textChunks = (index: number, value: string): StreamChunk[] => [
@@ -75,24 +77,30 @@ function streamOf(chunks: StreamChunk[]): AsyncIterable<StreamChunk> {
   }
 }
 
-/** Assemble the minimal real harness service spine for the agent loop. */
-async function composeSpine(): Promise<{ ctx: Context; dispose: () => Promise<void> }> {
+/** The testkit mounts production services; only the model and GitHub transport are scripted. */
+async function composeSpine() {
   const ctx = new Context()
-  const fibers = [
-    ctx.plugin(TypertRegistry),
-    ctx.plugin(AgentRegistry),
-    ctx.plugin(SessionStore),
-    ctx.plugin(LlmRuntime),
-    ctx.plugin(SystemPrompt),
-    ctx.plugin(ToolRuntime),
-    ctx.plugin(AgentLoop, { agents: [] }),
-  ]
-  await fibers[fibers.length - 1]
-  return {
-    ctx,
-    dispose: async () => {
-      await Promise.all(fibers.map(async fiber => fiber.dispose()))
-    },
+  try {
+    await mountAgentLoopTestDependencies(ctx)
+    await mountAgentLoopTestHarness(ctx)
+    const call = vi.fn<McpHost['call']>().mockResolvedValue({ content: 'ok', isError: false })
+    const runner = new AgentRunner({
+      accountName: account.name,
+      account,
+      agents: ctx.agents,
+      sessions: ctx.sessions,
+      agentDefaultModel: { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) },
+      tokenSource: { token: async () => 'tok' },
+      logger: silentLogger(),
+      hostFactory: async () => ({ listTools: async () => rawTools, call, close: async () => {} }),
+    })
+    const dispose = async () => {
+      try { await runner.dispose() } finally { await ctx.fiber.dispose() }
+    }
+    return { ctx, runner, call, dispose }
+  } catch (error) {
+    await ctx.fiber.dispose()
+    throw error
   }
 }
 
@@ -109,18 +117,17 @@ class ScriptedAdapter extends LlmAdapter {
 
   override stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     this.onStream?.(options)
-    const turn = this.turns[Math.min(this.index, this.turns.length - 1)] ?? []
-    this.index++
-    return streamOf(turn()) as never
+    const turn = this.turns[this.index++]
+    if (turn === undefined) throw new Error('unexpected extra model step')
+    return streamOf(turn())
   }
 }
 
 describe('AgentRunner against the real harness agent loop', () => {
   it('drives a full review turn: complete system prompt, guarded tool, session log, submitted state', async () => {
-    const { ctx, dispose } = await composeSpine()
+    const { ctx, runner, call, dispose } = await composeSpine()
     try {
       const seen: GenerateOptions[] = []
-      const mcpCalls: Array<{ remote: string; args: Record<string, unknown> }> = []
       // A global tool the review agent must NOT see: the setup restricts the
       // agent scope to only the scoped GitHub tools.
       ctx.tools.register({
@@ -144,30 +151,15 @@ describe('AgentRunner against the real harness agent loop', () => {
         options => seen.push(options),
       ))
 
-      const runner = new AgentRunner({
-        accountName: 'reviewer',
-        account,
-        agents: ctx.agents,
-        sessions: ctx.sessions,
-        agentDefaultModel: { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) },
-        tokenSource: { token: async () => 'tok' },
-        logger: silentLogger(),
-        hostFactory: async () => ({
-          listTools: async () => rawTools,
-          call: async (remote, args) => {
-            mcpCalls.push({ remote, args })
-            return { content: 'ok', isError: false }
-          },
-          close: async () => {},
-        } satisfies McpHost),
-      })
-
       const outcome = await runner.driveReview(pr, { text: 'Check security first.', source: 'owner/repo@main' }, new AbortController().signal)
 
       // The complete review system prompt reached the model.
       expect(seen).toHaveLength(2)
-      expect(seen[0].system).toContain('Check security first.')
-      expect(seen[0].system).toContain('Trust boundary')
+      const first = seen[0].messages[0]
+      expect(first.role).toBe('system')
+      const prompt = first.content.filter(block => block.type === 'text').map(block => block.text).join('')
+      expect(prompt).toContain('Check security first.')
+      expect(prompt).toContain('Trust boundary')
       // The review user prompt was the turn's user message.
       expect(seen[0].messages.some(message => message.role === 'user'
         && message.content.some(block => block.type === 'text' && block.text.includes('<pull_request>')))).toBe(true)
@@ -182,28 +174,40 @@ describe('AgentRunner against the real harness agent loop', () => {
       ])
       expect(requestTools).not.toContain('fake_global_tool')
       // The guarded write tool ran with validated arguments.
-      expect(mcpCalls).toEqual([{
-        remote: 'pull_request_review_write',
-        args: { owner: 'owner', repo: 'repo', pullNumber: 42, method: 'submit_pending', event: 'COMMENT' },
-      }])
+      expect(call).toHaveBeenCalledExactlyOnceWith('pull_request_review_write',
+        { owner: 'owner', repo: 'repo', pullNumber: 42, method: 'submit_pending', event: 'COMMENT' }, expect.any(AbortSignal))
       // The guard observed the successful COMMENT submit.
       expect(outcome.submitted).toBe(true)
       expect(outcome.text).toBe('Reviewed.')
+      // Check DSH's own workspace selectors, including while the PR is open.
+      const { id, origin, cwd } = ctx.sessions.list()[0].header
+      expect(cwd).toBe(account.workspaceDir)
+      expect(origin).toBe('side')
+      expect(parseReviewerSessionKey(id)).toMatchObject({ repository: 'owner/repo', number: '42' })
+      const ordinary = SessionId('ordinary')
+      const list = {
+        ids: [id, ordinary], phase: 'ready', projectionsBySession: {},
+        byId: {
+          [id]: { id, origin, cwd, retainedBy: { mainView: 1 }, blank: false, running: false, updatedAt: 1, displayTitle: id },
+          [ordinary]: { id: ordinary, cwd, retainedBy: {}, blank: false, running: false, updatedAt: 2, displayTitle: ordinary },
+        },
+      } as Parameters<typeof visibleSessionIds>[0]
+      expect(visibleSessionIds(list, [], 'show')).toEqual([ordinary])
+      const groups = deriveGroups(list, [], { pinnedSessionIds: [], archivedSessionIds: [], archivedFilter: 'default' }, new Map(), { expandedGroups: [''] })
+      expect(groups.flatMap(group => group.sessions.map(row => row.id))).toEqual([ordinary])
       // The turn is in the real session log.
-      const types = ctx.sessions.list()[0].events.map(event => event.type)
+      const types = (await ctx.sessions.list()[0].readEvents()).map(event => event.type)
       expect(types).toContain('user/message')
       expect(types).toContain('assistant/message')
       expect(types).toContain('tool/call')
       expect(types).toContain('turn/end')
-
-      await runner.dispose()
     } finally {
       await dispose()
     }
   })
 
   it('rejects a tool call targeting another PR through the real pipeline', async () => {
-    const { ctx, dispose } = await composeSpine()
+    const { ctx, runner, call, dispose } = await composeSpine()
     try {
       ctx.llm.registerAdapter(['deepseek'], new ScriptedAdapter([
         () => [
@@ -213,30 +217,43 @@ describe('AgentRunner against the real harness agent loop', () => {
         () => [...textChunks(0, 'Stopped.'), ...finish('stop')],
       ]))
 
-      const runner = new AgentRunner({
-        accountName: 'reviewer',
-        account,
-        agents: ctx.agents,
-        sessions: ctx.sessions,
-        agentDefaultModel: { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) },
-        tokenSource: { token: async () => 'tok' },
-        logger: silentLogger(),
-        hostFactory: async () => ({
-          listTools: async () => rawTools,
-          call: async () => ({ content: 'ok', isError: false }),
-          close: async () => {},
-        } satisfies McpHost),
-      })
-
       const outcome = await runner.driveReview(pr, { text: 'trusted', source: 'x' }, new AbortController().signal)
       expect(outcome.submitted).toBe(false)
+      expect(call).not.toHaveBeenCalled()
       // The tool result the model saw carries the guard's rejection.
       const session = ctx.sessions.list()[0]
-      const toolResult = session.events.find(event => event.type === 'tool/result')
-      expect(toolResult?.type).toBe('tool/result')
-      expect(JSON.stringify(toolResult)).toContain('must target current PR')
+      const toolResult = (await session.readEvents()).find(event => event.type === 'tool/result')
+      expect(toolResult?.data.message.isError).toBe(true)
+      expect(toolResult?.data.message.content).toContainEqual({ type: 'text', text: expect.stringContaining('must target current PR') })
+    } finally {
+      await dispose()
+    }
+  })
 
-      await runner.dispose()
+  it('reuses the review session for chat without permitting writes or replaying the previous reply', async () => {
+    const { ctx, runner, call, dispose } = await composeSpine()
+    try {
+      ctx.llm.registerAdapter(['deepseek'], new ScriptedAdapter([
+        () => [...textChunks(0, 'Original review.'), ...finish('stop')],
+        () => [
+          ...toolCallChunks(0, 'chat-write', 'mcp_github_pull_request_review_write', JSON.stringify({ owner: 'owner', repo: 'repo', pullNumber: 42, method: 'create' })),
+          ...finish('tool-calls'),
+        ],
+        () => finish('stop'),
+      ]))
+      const signal = new AbortController().signal
+      const review = await runner.driveReview(pr, { text: 'trusted', source: 'x' }, signal)
+      expect(review.text).toBe('Original review.')
+      const [session] = ctx.sessions.list()
+      const start = session.seq
+      expect(await runner.driveChat(pr, 'Please write a review.', signal)).toBe('')
+      expect(ctx.sessions.list().map(entry => entry.id)).toEqual([session.id])
+      expect(call).not.toHaveBeenCalled()
+      const chatLog = await session.readEvents(start)
+      expect(chatLog.find(event => event.type === 'tool/result')?.data.message.content).toContainEqual({
+        type: 'text', text: expect.stringContaining('not available during /bot chat'),
+      })
+      expect(chatLog.find(event => event.type === 'turn/end')?.data.reason.kind).toBe('completed')
     } finally {
       await dispose()
     }

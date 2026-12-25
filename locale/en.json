@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "GitHub Reviewer",
+    "description": "Open GitHub Reviewer in the left sidebar to check the worker and configure repositories and models. With GitHub credentials and an MCP server configured, the worker runs model reviews on open, non-draft PRs and posts COMMENT reviews. Opening the panel does not trigger a review."
+  }
+}

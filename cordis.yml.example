@@ -63,8 +63,8 @@
     name: org
     # uiSettings defaults to true. Only this primary instance may own the fixed
     # `github-reviewer` Web settings card; extra accounts below set it false.
-    # The card manages repositories, workspace fields, and review limits; auth,
-    # URLs, and MCP process settings remain composition-managed.
+    # The card manages repositories and review settings. Workspace fields,
+    # auth, URLs, and MCP process settings remain composition-managed.
     # Required GitHub App identity. The App needs:
     #   - Pull requests: read/write (reviews and comments)
     #   - Contents: read (on the base repository, for
@@ -84,10 +84,10 @@
     # polling no repositories.
     repositories:
       - 'owner/repo'
-    # Review sessions are filed under an auto-registered harness workspace
-    # (needs @deepseek-ai/dsh-workspace and its `workspaceRegistry` service; the
-    # web profile bundles it). Default directory:
-    # $DSH_HOME/github-reviewer/<name>, title: GithubReviewer.
+    # New PR sessions appear in GitHub Reviewer → Review sessions only.
+    # Opt in to ordinary session rows and automatic workspace registration:
+    # showInWorkspace: true
+    # The working directory is used in both modes; the title only when opted in.
     # workspaceDir: '/var/lib/dsh/ghr'
     # workspaceTitle: 'GithubReviewer'
     review:

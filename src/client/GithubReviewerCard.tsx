@@ -1,8 +1,8 @@
 /** Presentation component for the GitHub reviewer plugin settings card. */
 
-import React, { useEffect, useRef, useState } from 'react'
-import { IconPlusOutline16, IconTrashOutline16 } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import { useEffect, useId, useRef, useState } from 'react'
+import { IconPlusOutline16, IconTrashOutline16 } from './icons.tsx'
+import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {
   GithubReviewerCardFace,
   ReviewerCollectionState,
@@ -11,14 +11,12 @@ import type {
 } from './controller.ts'
 import type { GithubReviewerLocaleKey } from './locales.ts'
 import { RepositoryCombobox } from './RepositoryCombobox.tsx'
-import type {} from '@deepseek-ai/dsh-client-ui-settings-plugins/client'
+import { DEFAULT_REVIEW_INSTRUCTIONS } from '../default-instructions.ts'
+import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 
-export type GithubReviewerCardProps =
-  PropsRuntime<'settings.plugin.item'>
-  & PropsLocale<'settings.githubReviewer'>
-  & InjectFace<GithubReviewerCardFace>
+export type GithubReviewerCardProps = PropsLocale<'settings.githubReviewer'> & InjectFace<GithubReviewerCardFace>
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     'settings.githubReviewer': GithubReviewerLocaleKey
   }
@@ -27,24 +25,34 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 const fieldCopy: Array<{
   field: ReviewerTextField
   label: GithubReviewerLocaleKey
-  hint?: GithubReviewerLocaleKey
+  min?: number
   multiline?: boolean
 }> = [
-  { field: 'pollIntervalMs', label: 'pollIntervalMs' },
-  { field: 'workspaceDir', label: 'workspaceDir' },
-  { field: 'workspaceTitle', label: 'workspaceTitle' },
-  { field: 'maxToolCalls', label: 'maxToolCalls' },
-  { field: 'toolTimeoutMs', label: 'toolTimeoutMs' },
-  { field: 'toolResultLimit', label: 'toolResultLimit' },
-  { field: 'timeoutMs', label: 'timeoutMs' },
+  { field: 'pollIntervalMs', label: 'pollIntervalMs', min: 1000 },
+  { field: 'maxToolCalls', label: 'maxToolCalls', min: 1 },
+  { field: 'toolTimeoutMs', label: 'toolTimeoutMs', min: 1 },
+  { field: 'toolResultLimit', label: 'toolResultLimit', min: 1 },
+  { field: 'timeoutMs', label: 'timeoutMs', min: 1 },
   { field: 'defaultInstructions', label: 'defaultInstructions', multiline: true },
-  {
-    field: 'commandAuthorAssociations',
-    label: 'commandAuthorAssociations',
-    hint: 'commandAuthorAssociationsHint',
-    multiline: true,
-  },
 ]
+
+/** GitHub's documented `author_association` values plus the plugin wildcard. */
+const authorAssociationOptions = [
+  '*', 'OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR',
+  'FIRST_TIME_CONTRIBUTOR', 'FIRST_TIMER', 'MANNEQUIN', 'NONE',
+] as const
+
+const authorAssociationPresets = [
+  { id: 'maintainers', values: ['OWNER', 'MEMBER', 'COLLABORATOR'] },
+  { id: 'contributors', values: ['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR'] },
+  { id: 'any', values: ['*'] },
+] as const
+
+const authorAssociationLabel = (option: typeof authorAssociationOptions[number], t: GithubReviewerCardProps['t']) => {
+  if (option === '*') return t('anyAuthor')
+  return t(({ OWNER: 'authorOwner', MEMBER: 'authorMember', COLLABORATOR: 'authorCollaborator', CONTRIBUTOR: 'authorContributor',
+    FIRST_TIME_CONTRIBUTOR: 'authorFirstTimeContributor', FIRST_TIMER: 'authorFirstTimer', MANNEQUIN: 'authorMannequin', NONE: 'authorNone' } as const)[option])
+}
 
 /** Six-dot grip used as the model priority drag handle. */
 function DragGrip() {
@@ -82,13 +90,27 @@ function FieldMeta(props: {
 /** Render the card from framework-bound state and callbacks. */
 export function GithubReviewerCard(props: GithubReviewerCardProps) {
   const state = props.useGithubReviewerCard(snapshot => snapshot)
-  const [open, setOpen] = useState(false)
+  const prefix = useId()
+  const { open } = props
+  useEffect(open, [open])
   const [draggingModelIndex, setDraggingModelIndex] = useState<number | null>(null)
   const [dropModelIndex, setDropModelIndex] = useState<number | null>(null)
   const [modelMoveAnnouncement, setModelMoveAnnouncement] = useState('')
+  // The stored array has no mode. Keep a custom editing session explicit even
+  // when adding or removing an identity happens to reproduce a preset.
+  const [customOverride, setCustomOverride] = useState(false)
   const pendingModelFocus = useRef<number | null>(null)
   const modelHandles = useRef<Array<HTMLButtonElement | null>>([])
   const modelDragDepths = useRef(new Map<number, number>())
+  const pendingOwnerFocus = useRef<number | null>(null)
+  const ownerInputs = useRef<Array<HTMLInputElement | null>>([])
+
+  useEffect(() => {
+    const index = pendingOwnerFocus.current
+    if (index === null) return
+    pendingOwnerFocus.current = null
+    ownerInputs.current[index]?.focus()
+  }, [state.repositories.rows])
 
   useEffect(() => {
     const index = pendingModelFocus.current
@@ -96,7 +118,6 @@ export function GithubReviewerCard(props: GithubReviewerCardProps) {
     modelHandles.current[index]?.focus()
     pendingModelFocus.current = null
   }, [state.models.rows])
-  if (!state.available) return null
   const disabled = !state.writable || state.saving
   const invalid = state.repositories.invalid
     || state.models.invalid
@@ -106,32 +127,35 @@ export function GithubReviewerCard(props: GithubReviewerCardProps) {
     .map(repository => [repository.owner.toLowerCase(), repository.owner] as const)).values()]
     .sort((left, right) => left.localeCompare(right, undefined, { sensitivity: 'base' }))
   const addModelDisabled = disabled || selectableModelGroups.length === 0
+  const previousGeneration = state.health !== null && state.health.repositories > 0
+    && (state.health.state === 'unconfigured' || state.health.state === 'error')
   return (
-    <li className={open ? 'ghr-card ghr-card-open' : 'ghr-card'}>
-      <button
-        type="button"
-        className="ghr-header"
-        aria-expanded={open}
-        aria-label={`${props.t(open ? 'collapse' : 'expand')}: ${props.t('title')}`}
-        onClick={() => { setOpen(!open) }}
-      >
-        <span className="ghr-head-text">
-          <span className="ghr-name">{props.t('title')}</span>
-          <span className="ghr-description">{props.t('description')}</span>
-        </span>
-        {state.dirty ? <span className="ghr-pending">{props.t('unsaved')}</span> : null}
-        <span className={open ? 'ghr-chevron ghr-chevron-open' : 'ghr-chevron'} aria-hidden="true">⌄</span>
-      </button>
-      {open
+    <div className="ghr-settings">
+      <div className="ghr-status" data-state={state.health?.state}>
+        <div role="status">
+          <b>{props.t('runtime')}</b>
+          <span>{props.t(state.checking ? 'checking' : state.health?.state ?? 'statusUnavailable')}</span>
+          {state.health && !state.checking ? <small>{props.t(previousGeneration ? 'previousRepositories' : 'activeRepositories')}: {state.health.repositories}</small> : null}
+        </div>
+        <button type="button" disabled={state.checking} onClick={props.refresh}>{props.t(state.health ? 'refresh' : 'retry')}</button>
+      </div>
+      {state.health?.state === 'error' ? <p className="ghr-notice">{props.t('runtimeErrorHint')}</p> : null}
+      {previousGeneration ? <p className="ghr-notice">{props.t('previousRuntimeHint')}</p> : null}
+      {state.health !== null && state.form !== 'ready'
+        ? <div className="ghr-notice" role="status">{props.t(state.form === 'loading' ? 'loadingSettings' : 'unavailable')}
+            {state.form === 'error' ? <button type="button" onClick={props.refresh}>{props.t('retry')}</button> : null}
+          </div>
+        : null}
+      {state.health !== null && state.form === 'ready'
         ? (
           <div className="ghr-body">
             {!state.writable ? <p className="ghr-warning">{props.t('readOnly')}</p> : null}
 
             <section className="ghr-field ghr-collection">
               <div className="ghr-field-head">
-                <h4>{props.t('repositories')}</h4>
+                <h2>{props.t('repositories')}</h2>
                 <FieldMeta field="repositories" state={state.repositories} disabled={disabled} reset={props.reset} t={props.t} />
-                {state.repositoryCatalog.loaded || state.repositoryCatalog.loading || state.repositoryCatalog.error !== null
+                {state.canListRepositories && (state.repositoryCatalog.loaded || state.repositoryCatalog.loading || state.repositoryCatalog.error !== null)
                   ? (
                     <button
                       type="button"
@@ -163,14 +187,15 @@ export function GithubReviewerCard(props: GithubReviewerCardProps) {
                         && !state.repositoryCatalog.repositories.some(repository =>
                           repository.owner.localeCompare(row.owner, undefined, { sensitivity: 'base' }) === 0
                           && repository.repository.localeCompare(row.repository, undefined, { sensitivity: 'base' }) === 0)
-                      const warningId = `github-reviewer-repository-${index}-warning`
+                       const warningId = `${prefix}-repository-${index}-warning`
                       const describedBy = unknown
-                        ? `github-reviewer-repositories-hint ${warningId}`
-                        : 'github-reviewer-repositories-hint'
+                         ? `${prefix}-repositories-hint ${warningId}`
+                         : `${prefix}-repositories-hint`
                       return (
                         <div className="ghr-row" key={index}>
                           <RepositoryCombobox
                             label={props.t('repositoryOwner')}
+                            inputRef={element => { ownerInputs.current[index] = element }}
                             value={row.owner}
                             options={ownerOptions}
                             disabled={disabled}
@@ -206,7 +231,7 @@ export function GithubReviewerCard(props: GithubReviewerCardProps) {
                   </div>
                   )}
               <div className="ghr-collection-footer">
-                <p id="github-reviewer-repositories-hint" className={state.repositories.invalid ? 'ghr-invalid' : 'ghr-hint'}>
+                <p id={`${prefix}-repositories-hint`} className={state.repositories.invalid ? 'ghr-invalid' : 'ghr-hint'}>
                   {props.t(state.repositories.invalid ? 'repositoriesInvalid' : 'repositoriesHint')}
                 </p>
                 <button
@@ -215,7 +240,10 @@ export function GithubReviewerCard(props: GithubReviewerCardProps) {
                   disabled={disabled}
                   aria-label={props.t('addRepository')}
                   title={props.t('addRepository')}
-                  onClick={props.addRepository}
+                  onClick={() => {
+                    pendingOwnerFocus.current = state.repositories.rows.length
+                    props.addRepository()
+                  }}
                 >
                   <IconPlusOutline16 size={14} />
                 </button>
@@ -224,7 +252,7 @@ export function GithubReviewerCard(props: GithubReviewerCardProps) {
 
             <section className="ghr-field ghr-collection">
               <div className="ghr-field-head">
-                <h4>{props.t('models')}</h4>
+                <h2>{props.t('models')}</h2>
                 <FieldMeta field="models" state={state.models} disabled={disabled} reset={props.reset} t={props.t} />
               </div>
               <span className="ghr-sr-only" aria-live="polite">{modelMoveAnnouncement}</span>
@@ -335,7 +363,7 @@ export function GithubReviewerCard(props: GithubReviewerCardProps) {
                             <select
                               value={row.provider}
                               disabled={disabled || selectableModelGroups.length === 0}
-                              aria-describedby="github-reviewer-models-hint"
+                               aria-describedby={`${prefix}-models-hint`}
                               onChange={(event) => { props.editModelProvider(index, event.target.value) }}
                             >
                               {providerUnavailable ? <option value={row.provider}>{row.provider} ({props.t('catalogUnavailable')})</option> : null}
@@ -347,7 +375,7 @@ export function GithubReviewerCard(props: GithubReviewerCardProps) {
                             <select
                               value={row.model}
                               disabled={disabled || group === undefined || group.models.length === 0}
-                              aria-describedby="github-reviewer-models-hint"
+                               aria-describedby={`${prefix}-models-hint`}
                               onChange={(event) => { props.editModel(index, event.target.value) }}
                             >
                               {modelUnavailable ? <option value={row.model}>{row.model} ({props.t('catalogUnavailable')})</option> : null}
@@ -370,6 +398,7 @@ export function GithubReviewerCard(props: GithubReviewerCardProps) {
                   </div>
                   )}
               {state.modelCatalog.loading ? <p className="ghr-hint">{props.t('modelsLoading')}</p> : null}
+              {!state.canListModels ? <p className="ghr-hint">{props.t('modelsNoAccess')}</p> : null}
               {state.modelCatalog.error !== null
                 ? (
                   <p className="ghr-warning" role="status">
@@ -383,7 +412,7 @@ export function GithubReviewerCard(props: GithubReviewerCardProps) {
                 ? <button type="button" className="ghr-retry" disabled={state.modelCatalog.loading} onClick={props.retryModels}>{props.t('retry')}</button>
                 : null}
               <div className="ghr-collection-footer">
-                <p id="github-reviewer-models-hint" className={state.models.invalid ? 'ghr-invalid' : 'ghr-hint'}>
+                <p id={`${prefix}-models-hint`} className={state.models.invalid ? 'ghr-invalid' : 'ghr-hint'}>
                   {props.t(state.models.invalid ? 'modelsInvalid' : 'modelsHint')}
                 </p>
                 <button
@@ -399,12 +428,12 @@ export function GithubReviewerCard(props: GithubReviewerCardProps) {
               </div>
             </section>
 
-            <div className="ghr-grid">
+            <section className="ghr-field"><h2>{props.t('reviewSettings')}</h2><div className="ghr-grid">
               {fieldCopy.map((copy) => {
                 const field = state.fields[copy.field]
-                const id = `github-reviewer-${copy.field}`
+                const id = `${prefix}-${copy.field}`
                 return (
-                  <div className="ghr-field" key={copy.field}>
+                  <div className={copy.multiline ? 'ghr-field ghr-wide' : 'ghr-field'} key={copy.field}>
                     <div className="ghr-field-head">
                       <label htmlFor={id}>{props.t(copy.label)}</label>
                       <FieldMeta field={copy.field} state={field} disabled={disabled} reset={props.reset} t={props.t} />
@@ -416,33 +445,111 @@ export function GithubReviewerCard(props: GithubReviewerCardProps) {
                           value={field.text}
                           disabled={disabled}
                           aria-invalid={field.invalid || undefined}
-                          aria-describedby={`${id}-hint`}
-                          rows={copy.field === 'defaultInstructions' ? 6 : 3}
+                          aria-describedby={field.invalid ? `${id}-hint` : undefined}
+                          placeholder={DEFAULT_REVIEW_INSTRUCTIONS}
+                          rows={6}
                           onChange={(event) => { props.edit(copy.field, event.target.value) }}
                         />
                         )
                       : (
                         <input
                           id={id}
-                          type="text"
+                          type="number"
+                          min={copy.min}
+                          step={1}
                           value={field.text}
                           disabled={disabled}
                           aria-invalid={field.invalid || undefined}
-                          aria-describedby={`${id}-hint`}
+                          aria-describedby={field.invalid ? `${id}-hint` : undefined}
                           onChange={(event) => { props.edit(copy.field, event.target.value) }}
                         />
                         )}
-                    <p id={`${id}-hint`} className={field.invalid ? 'ghr-invalid' : 'ghr-hint'}>
-                      {field.invalid ? props.t('invalid') : copy.hint === undefined ? '' : props.t(copy.hint)}
-                    </p>
+                    {field.invalid && <p id={`${id}-hint`} className="ghr-invalid">{props.t('invalid')}</p>}
                   </div>
                 )
               })}
-            </div>
+              {(() => {
+                const field = state.fields.commandAuthorAssociations
+                const selected = new Set(field.text.split(/[\n,]/).map(value => value.trim().toUpperCase()).filter(Boolean))
+                const preset = authorAssociationPresets.find(({ values }) =>
+                  values.length === selected.size && values.every(value => selected.has(value)))
+                const mode = customOverride ? 'custom' : preset?.id ?? 'custom'
+                const available = authorAssociationOptions.filter(option => option !== '*' && !selected.has(option))
+                const editIdentities = (next: string[]) => {
+                  if (disabled || mode !== 'custom') return
+                  setCustomOverride(true)
+                  props.edit('commandAuthorAssociations', next.join(', '))
+                }
+                const id = `${prefix}-commandAuthorAssociations`
+                return (
+                  <div className="ghr-field ghr-wide ghr-permission-card">
+                    <div className="ghr-field-head">
+                      <span id={id}>{props.t('commandAuthorAssociations')}</span>
+                      <FieldMeta field="commandAuthorAssociations" state={field} disabled={disabled} t={props.t}
+                        reset={key => { setCustomOverride(false); props.reset(key) }} />
+                    </div>
+                    <select
+                      value={mode}
+                      disabled={disabled}
+                      aria-label={props.t('commandAuthorAssociations')}
+                      onChange={(event) => {
+                        if (disabled) return
+                        const next = authorAssociationPresets.find(entry => entry.id === event.target.value)
+                        if (next !== undefined) {
+                          setCustomOverride(false)
+                          props.edit('commandAuthorAssociations', [...next.values].join(', '))
+                        } else {
+                          setCustomOverride(true)
+                        }
+                      }}
+                    >
+                      <option value="maintainers">{props.t('presetMaintainers')}</option>
+                      <option value="contributors">{props.t('presetContributors')}</option>
+                      <option value="any">{props.t('presetAny')}</option>
+                      <option value="custom">{props.t('presetCustom')}</option>
+                    </select>
+                    <div className="ghr-permission-picker">
+                      {mode === 'custom' && !selected.has('*') && available.length > 0 && (
+                        <select
+                          value=""
+                          disabled={disabled}
+                          aria-label={props.t('addAuthorAssociation')}
+                          onChange={(event) => {
+                            const option = available.find(value => value === event.target.value)
+                            if (option) editIdentities([...selected, option])
+                          }}
+                        >
+                          <option value="">{props.t('addAuthorAssociation')}</option>
+                          {available.map(option => (
+                            <option value={option} key={option}>{authorAssociationLabel(option, props.t)}</option>
+                          ))}
+                        </select>
+                      )}
+                      {[...selected].map(option => {
+                        const known = authorAssociationOptions.find(value => value === option)
+                        const label = known ? authorAssociationLabel(known, props.t) : option
+                        return (
+                          <span className="ghr-chip" key={option}>
+                            {label}
+                            {mode === 'custom' && (
+                              <button type="button" disabled={disabled} aria-label={`${props.t('remove')}: ${label}`}
+                                onClick={() => { editIdentities([...selected].filter(value => value !== option)) }}>×</button>
+                            )}
+                          </span>
+                        )
+                      })}
+                      {selected.size === 0 ? <span className="ghr-badge-muted">{props.t('noneSelected')}</span> : null}
+                    </div>
+                  </div>
+                )
+              })()}
+            </div></section>
             <p className="ghr-hint">{props.t('savedHint')}</p>
             <footer className="ghr-actions">
+              <span className="ghr-saved" role="status">{state.saved ? props.t('saved') : ''}</span>
+              {state.dirty ? <span className="ghr-pending">{props.t('unsaved')}</span> : null}
               {state.failed ? <p className="ghr-warning" role="status">{props.t('saveFailed')}</p> : null}
-              <button type="button" disabled={!state.dirty || state.saving} onClick={props.discard}>
+              <button type="button" disabled={!state.dirty || state.saving} onClick={() => { setCustomOverride(false); props.discard() }}>
                 {props.t('discard')}
               </button>
               <button
@@ -457,6 +564,6 @@ export function GithubReviewerCard(props: GithubReviewerCardProps) {
           </div>
           )
         : null}
-    </li>
+    </div>
   )
 }

@@ -16,6 +16,7 @@ function account(repository: string): ResolvedAccountConfig {
     pollIntervalMs: 120_000,
     repositories: [repository],
     workspaceDir: '/tmp/reviewer',
+    showInWorkspace: false,
     workspaceTitle: 'GithubReviewer',
     review: {
       maxToolCalls: 30,
@@ -44,11 +45,58 @@ describe('ReviewerRestartController', () => {
     const factory = vi.fn(async (config: ResolvedAccountConfig, generation: number) => fakeRuntime(config, generation, disposed))
     const controller = new ReviewerRestartController(factory, recordingLogger([]))
 
-    await controller.start(account('owner/one'))
+    await controller.request(account('owner/one'))
 
     expect(controller.currentConfig()?.repositories).toEqual(['owner/one'])
     expect(factory).toHaveBeenCalledTimes(1)
     await controller.dispose()
+    expect(disposed).toEqual([1])
+  })
+
+  it('serializes duplicate startup and coalesces queued live edits', async () => {
+    const starts: string[] = []
+    const disposed: number[] = []
+    let resolveStart!: () => void
+    const opening = new Promise<void>(resolve => { resolveStart = resolve })
+    const controller = new ReviewerRestartController(async (config, gen) => {
+      starts.push(config.repositories[0]!)
+      await opening
+      return fakeRuntime(config, gen, disposed)
+    }, recordingLogger([]))
+    const pending = controller.request(account('a/one'))
+    await vi.waitFor(() => expect(starts).toEqual(['a/one']))
+    expect(controller.status()).toEqual({ state: 'starting', repositories: 0 })
+    void controller.request(account('a/two'))
+    const latest = controller.request(account('a/three'))
+    resolveStart()
+    await Promise.all([pending, latest])
+    expect(starts).toEqual(['a/one', 'a/three'])
+    expect(disposed).toEqual([1])
+    expect(controller.status()).toEqual({ state: 'running', repositories: 1 })
+    await controller.dispose()
+  })
+
+  it('teardown joins in-flight startup, does not commit it, and drops queued starts', async () => {
+    let unblock!: () => void
+    const opening = new Promise<void>(resolve => { unblock = resolve })
+    const disposed: number[] = []
+    const commit = vi.fn()
+    const factory = vi.fn(async (config: ResolvedAccountConfig, generation: number, signal: AbortSignal) => {
+      await opening
+      expect(signal.aborted).toBe(true)
+      return fakeRuntime(config, generation, disposed)
+    })
+    const controller = new ReviewerRestartController(factory, recordingLogger([]), commit)
+    void controller.request(account('a/one'))
+    await vi.waitFor(() => expect(factory).toHaveBeenCalledOnce())
+    void controller.request(account('a/two'))
+    const stopped = controller.dispose()
+    expect(controller.dispose()).toBe(stopped)
+    unblock()
+    await stopped
+    expect(factory).toHaveBeenCalledOnce()
+    expect(commit).not.toHaveBeenCalled()
+    expect(controller.currentConfig()).toBeUndefined()
     expect(disposed).toEqual([1])
   })
 
@@ -62,7 +110,7 @@ describe('ReviewerRestartController', () => {
     const controller = new ReviewerRestartController(factory, recordingLogger([]))
 
     await expect(controller.listAccessibleRepositories()).rejects.toThrow('unavailable')
-    await controller.start(account('owner/repo'))
+    await controller.request(account('owner/repo'))
     await expect(controller.listAccessibleRepositories()).resolves.toEqual(repositories)
     expect(listAccessibleRepositories).toHaveBeenCalledTimes(1)
     await controller.dispose()
@@ -73,7 +121,7 @@ describe('ReviewerRestartController', () => {
     const factory = vi.fn(async (config: ResolvedAccountConfig, generation: number) => fakeRuntime(config, generation, []))
     const controller = new ReviewerRestartController(factory, recordingLogger([]))
     const initial = account('owner/one')
-    await controller.start(initial)
+    await controller.request(initial)
 
     controller.request(structuredClone(initial))
     await new Promise(resolve => setTimeout(resolve, 10))
@@ -93,7 +141,7 @@ describe('ReviewerRestartController', () => {
       }
     })
     const controller = new ReviewerRestartController(factory, recordingLogger([]))
-    await controller.start(account('owner/one'))
+    await controller.request(account('owner/one'))
 
     controller.request(account('owner/two'))
     await vi.waitFor(() => expect(controller.currentConfig()?.repositories).toEqual(['owner/two']))
@@ -111,12 +159,13 @@ describe('ReviewerRestartController', () => {
       return fakeRuntime(config, generation, [])
     })
     const controller = new ReviewerRestartController(factory, recordingLogger(lines))
-    await controller.start(account('owner/good'))
+    await controller.request(account('owner/good'))
 
     controller.request(account('owner/bad'))
     await vi.waitFor(() => expect(attempts).toBe(3))
 
     expect(controller.currentConfig()?.repositories).toEqual(['owner/good'])
+    expect(controller.status()).toEqual({ state: 'error', repositories: 1 })
     expect(lines.some(line => line.includes('restart failed'))).toBe(true)
     expect(lines.some(line => line.includes('restored the previous'))).toBe(true)
     await controller.dispose()
@@ -130,7 +179,7 @@ describe('ReviewerRestartController', () => {
       return fakeRuntime(config, generation, [])
     })
     const controller = new ReviewerRestartController(factory, recordingLogger([]))
-    await controller.start(account('owner/old'))
+    await controller.request(account('owner/old'))
     failOld = true
 
     controller.request(account('owner/bad'))

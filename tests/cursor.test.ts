@@ -8,6 +8,8 @@ import {
   cursorKey,
   markCommentCheck,
   markCursor,
+  markSkipped,
+  clearSkip,
   markReviewFailure,
   markReviewing,
   reviewBackoffActive,
@@ -47,14 +49,27 @@ describe('cursor state', () => {
     expect(shouldProcessCursor(state, pr(1, 'aaa'))).toBe(false)
   })
 
-  it('skips missing-instructions PRs with an unchanged head SHA', () => {
+  it('revisits legacy missing-instructions PRs with an unchanged head SHA', () => {
     const state: CursorState = { prs: { 'owner/repo#1': { headSHA: 'aaa', status: CURSOR_STATUS_MISSING_INSTRUCTIONS } } }
-    expect(shouldProcessCursor(state, pr(1, 'aaa'))).toBe(false)
+    expect(shouldProcessCursor(state, pr(1, 'aaa'))).toBe(true)
   })
 
   it('re-reviews PRs left in the reviewing state (interrupted review)', () => {
     const state: CursorState = { prs: { 'owner/repo#1': { headSHA: 'aaa', status: CURSOR_STATUS_REVIEWING } } }
     expect(shouldProcessCursor(state, pr(1, 'aaa'))).toBe(true)
+  })
+
+  it('pauses PR-level skips across SHAs but current skips only one SHA', () => {
+    const state: CursorState = { prs: {} }
+    const current = pr(2, 'aaa')
+    markSkipped(state, current, 'current', 'no new findings', new Date())
+    expect(shouldProcessCursor(state, current)).toBe(false)
+    expect(shouldProcessCursor(state, pr(2, 'bbb'))).toBe(true)
+    markSkipped(state, current, 'pr', 'generated files', new Date())
+    expect(shouldProcessCursor(state, current)).toBe(false)
+    expect(shouldProcessCursor(state, pr(2, 'bbb'))).toBe(false)
+    clearSkip(state, current)
+    expect(shouldProcessCursor(state, pr(2, 'bbb'))).toBe(true)
   })
 
   it('marks reviewing while preserving failure/backoff state', () => {

@@ -1,433 +1,273 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { SettingsScope, SettingsScopeSnapshot } from '@deepseek-ai/dsh-client-runtime/client'
-import { GithubReviewerCardController } from '../src/client/controller.ts'
+import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
+import type { SettingsPathOpView } from '@deepseek-ai/dsh-api-remotes/client'
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
+import { GithubReviewerCardController, type ReviewerServices } from '../src/client/controller.ts'
+import type { ReviewerStatus, RepositoryCatalog } from '../src/repository-catalog-contract.ts'
 import type { ReviewerSettings } from '../src/settings-contract.ts'
 
-vi.mock('@deepseek-ai/dsh-client-runtime/client', () => ({
-  createSnapshotStore<T>(initial: T) {
-    let snapshot = structuredClone(initial)
-    const listeners = new Set<() => void>()
-    return {
-      getSnapshot: () => snapshot,
-      subscribe(listener: () => void) {
-        listeners.add(listener)
-        return () => { listeners.delete(listener) }
-      },
-      update(recipe: (draft: T) => void) {
-        const next = structuredClone(snapshot)
-        recipe(next)
-        snapshot = next
-        for (const listener of listeners) listener()
-      },
-    }
-  },
-}))
-
 const value: ReviewerSettings = {
-  pollIntervalMs: 120_000,
-  repositories: ['owner/repo'],
-  workspaceDir: '/tmp/reviewer',
-  workspaceTitle: 'GithubReviewer',
-  review: {
-    maxToolCalls: 30,
-    toolTimeoutMs: 30_000,
-    toolResultLimit: 60_000,
-    timeoutMs: 900_000,
-    defaultInstructions: '',
-    commandAuthorAssociations: ['OWNER'],
-    models: [],
-  },
+  pollIntervalMs: 120000, repositories: ['owner/repo'], workspaceDir: '/tmp/reviewer', workspaceTitle: 'GithubReviewer',
+  review: { maxToolCalls: 30, toolTimeoutMs: 30000, toolResultLimit: 60000, timeoutMs: 900000,
+    defaultInstructions: '', commandAuthorAssociations: ['OWNER'], models: [] },
+}
+const health: ReviewerStatus = { state: 'running', repositories: 1 }
+const groups = [
+  { id: 'openai', name: 'OpenAI', models: [{ id: 'gpt', name: 'GPT' }, { id: 'mini', name: 'Mini' }] },
+  { id: 'deepseek', name: 'DeepSeek', models: [{ id: 'chat', name: 'Chat' }] },
+]
+function deferred<T>() {
+  let resolve!: (answer: T) => void
+  const promise = new Promise<T>(r => { resolve = r })
+  return { resolve, promise }
 }
 
-function scope(user: unknown = {}, current: ReviewerSettings = value): SettingsScope<ReviewerSettings> {
-  const snapshot: SettingsScopeSnapshot<ReviewerSettings> = {
-    status: 'ready',
-    value: current,
-    base: current,
-    user,
-    revision: 7,
-    writable: true,
-    mode: 'host',
-  }
-  return {
-    getSnapshot: () => snapshot,
-    subscribe: () => () => {},
-    set: vi.fn(),
-    unset: vi.fn(),
-  }
-}
-
-function mutableScope() {
-  let snapshot: SettingsScopeSnapshot<ReviewerSettings> = {
-    status: 'ready',
-    value,
-    base: value,
-    user: {},
-    revision: 7,
-    writable: true,
-    mode: 'host',
-  }
+/** ConfigForm publishes canonical snapshots before mutate() resolves, including its recovery read on conflict. */
+function setup(overrides: Partial<ReviewerServices> = {}) {
+  let current: ConfigFormSnapshot<ReviewerSettings> = { status: 'ready', value, base: value, user: {}, revision: 7, writable: true }
   const listeners = new Set<() => void>()
-  return {
-    scope: {
-      getSnapshot: () => snapshot,
-      subscribe(listener: () => void) {
-        listeners.add(listener)
-        return () => { listeners.delete(listener) }
-      },
-      set: vi.fn(),
-      unset: vi.fn(),
-    } as SettingsScope<ReviewerSettings>,
-    publish(patch: Partial<SettingsScopeSnapshot<ReviewerSettings>>) {
-      snapshot = { ...snapshot, ...patch }
-      for (const listener of listeners) listener()
-    },
+  function publish(patch: Partial<ConfigFormSnapshot<ReviewerSettings>>) {
+    current = { ...current, ...patch }
+    for (const fn of listeners) fn()
   }
-}
-
-function successResponse(savedValue: ReviewerSettings = value, revision = 8) {
-  return {
-    id: 1,
-    result: {
-      ok: true as const,
-      value: {
-        ns: 'github-reviewer',
-        value: savedValue,
-        base: value,
-        user: {},
-        revision,
-        schema: {},
-        secrets: {},
-        applies: 'live' as const,
-      },
-    },
+  const mutate = vi.fn<ConfigForm<ReviewerSettings>['mutate']>(async (_ops, revision) => {
+    if (revision !== current.revision) return false
+    publish({ revision: revision + 1 })
+    return true
+  })
+  const form: ConfigForm<ReviewerSettings> = {
+    getSnapshot: () => current,
+    subscribe(fn) { listeners.add(fn); return () => { listeners.delete(fn) } },
+    mutate, set: vi.fn(), unset: vi.fn(),
   }
+  const catalog = vi.fn<ReviewerServices['catalog']>(async () => ({ ok: true, value: {
+    default: { provider: 'deepseek', model: 'chat' }, routableProviders: ['openai', 'deepseek'], groups, failures: [],
+  } }))
+  const services = { form: vi.fn(() => form), ensureSettings: vi.fn(async () => {}),
+    catalog, status: vi.fn(async () => health), repositories: vi.fn(async () => ({ repositories: [] })), ...overrides }
+  const controller = new GithubReviewerCardController(services)
+  for (const action of ['models', 'repositories', 'mutate'] as const) controller.setAccess(action, true)
+  const face = controller.inject()
+  const snapshot = face.hooks.githubReviewerCard.getSnapshot
+  async function open() {
+    const close = face.open()
+    await vi.waitFor(() => expect(snapshot().form).toBe('ready'))
+    return close
+  }
+  return { controller, face, snapshot, services, catalog, listeners, publish, open, mutate }
 }
 
-function reviewerApi(
-  mutate = vi.fn(async () => successResponse()),
-  models = vi.fn(async () => ({
-    id: 1,
-    result: {
-      ok: true as const,
-      value: {
-        groups: [
-          { id: 'openai', name: 'OpenAI', models: [{ id: 'gpt', name: 'GPT' }, { id: 'mini', name: 'Mini' }] },
-          { id: 'deepseek', name: 'DeepSeek', models: [{ id: 'chat', name: 'Chat' }] },
-        ],
-        failures: [],
-      },
-    },
-  })),
-) {
-  return { settings: { mutate }, llm: { models } } as never
-}
-
-describe('GithubReviewerCardController', () => {
-  it('submits structured repository rows and text edits in one revision-fenced batch', async () => {
-    const mutate = vi.fn(async () => successResponse())
-    const controller = new GithubReviewerCardController(scope(), reviewerApi(mutate))
-    const face = controller.inject()
-
-    face.editRepository(0, 'owner', 'one')
-    face.addRepository()
-    face.editRepository(1, 'owner', 'two')
-    face.editRepository(1, 'repository', 'repo')
-    face.edit('pollIntervalMs', '60000')
-    face.save()
-    await vi.waitFor(() => expect(mutate).toHaveBeenCalledTimes(1))
-
-    expect(mutate).toHaveBeenCalledWith({
-      ns: 'github-reviewer',
-      expectedRevision: 7,
-      ops: [
-        { op: 'set', path: ['repositories'], value: ['one/repo', 'two/repo'] },
-        { op: 'set', path: ['pollIntervalMs'], value: 60_000 },
-      ],
-    })
-    await controller.dispose()
+describe('shared reviewer editor', () => {
+  it('does no I/O before opening, checks the real owner before reading settings or models, and retries', async () => {
+    const status = vi.fn<ReviewerServices['status']>().mockRejectedValueOnce(new Error('no UI owner')).mockResolvedValue(health)
+    const h = setup({ status })
+    h.controller.reconnect()
+    expect(status).not.toHaveBeenCalled()
+    h.face.open()
+    await vi.waitFor(() => expect(h.snapshot().checking).toBe(false))
+    expect(h.snapshot().health).toBeNull()
+    h.face.ensureRepositoryCatalog()
+    h.face.edit('workspaceTitle', 'not allowed')
+    h.face.save()
+    await Promise.resolve()
+    expect(h.services.form).not.toHaveBeenCalled()
+    expect(h.catalog).not.toHaveBeenCalled()
+    expect(h.services.repositories).not.toHaveBeenCalled()
+    expect(h.mutate).not.toHaveBeenCalled()
+    expect(h.snapshot().dirty).toBe(false)
+    h.face.refresh()
+    await vi.waitFor(() => expect(h.snapshot().health).toEqual(health))
+    expect(h.catalog).toHaveBeenCalledOnce()
+    await h.controller.dispose()
   })
 
-  it('fences a draft against the revision it was first edited from', async () => {
-    const harness = mutableScope()
-    const mutate = vi.fn(async () => successResponse())
-    const controller = new GithubReviewerCardController(harness.scope, reviewerApi(mutate))
-    const face = controller.inject()
-
-    face.edit('workspaceTitle', 'Draft')
-    harness.publish({ revision: 8, value: { ...value, workspaceTitle: 'Concurrent' } })
-    face.save()
-    await vi.waitFor(() => expect(mutate).toHaveBeenCalledTimes(1))
-
-    expect(mutate.mock.calls[0]?.[0]).toMatchObject({ expectedRevision: 7 })
-    await controller.dispose()
+  it('recovers a failed first settings read and waits for the namespace before loading models', async () => {
+    const ensureSettings = vi.fn<ReviewerServices['ensureSettings']>().mockRejectedValueOnce(new Error('offline')).mockResolvedValue(undefined)
+    const h = setup({ ensureSettings })
+    h.publish({ status: 'loading', value: undefined })
+    h.face.open()
+    await vi.waitFor(() => expect(h.snapshot().form).toBe('error'))
+    expect(h.catalog).not.toHaveBeenCalled()
+    h.publish({ status: 'unavailable', value: undefined })
+    await h.controller.refresh()
+    expect(h.snapshot().form).toBe('unavailable')
+    expect(h.catalog).not.toHaveBeenCalled()
+    h.publish({ status: 'ready', value })
+    await vi.waitFor(() => expect(h.catalog).toHaveBeenCalledOnce())
+    expect(h.snapshot().fields.workspaceTitle.text).toBe(value.workspaceTitle)
+    await h.controller.dispose()
   })
 
-  it('preserves an edit made while a previous save is in flight', async () => {
-    let resolveFirst: ((response: ReturnType<typeof successResponse>) => void) | undefined
-    const first = new Promise<ReturnType<typeof successResponse>>(resolve => { resolveFirst = resolve })
-    const mutate = vi.fn()
-      .mockImplementationOnce(() => first)
-      .mockImplementationOnce(async () => successResponse({ ...value, pollIntervalMs: 60_000 }, 9))
-    const controller = new GithubReviewerCardController(scope(), reviewerApi(mutate))
-    const face = controller.inject()
-
-    face.edit('workspaceTitle', 'First save')
-    face.save()
-    await vi.waitFor(() => expect(mutate).toHaveBeenCalledTimes(1))
-    face.edit('pollIntervalMs', '60000')
-    resolveFirst?.(successResponse({ ...value, workspaceTitle: 'First save' }, 8))
-    await vi.waitFor(() => expect(face.hooks.githubReviewerCard.getSnapshot().saving).toBe(false))
-
-    expect(face.hooks.githubReviewerCard.getSnapshot().dirty).toBe(true)
-    expect(face.hooks.githubReviewerCard.getSnapshot().fields.pollIntervalMs.text).toBe('60000')
-    face.save()
-    await vi.waitFor(() => expect(mutate).toHaveBeenCalledTimes(2))
-    expect(mutate.mock.calls[1]?.[0]).toMatchObject({
-      expectedRevision: 8,
-      ops: [{ op: 'set', path: ['pollIntervalMs'], value: 60_000 }],
-    })
-    await controller.dispose()
+  it('fences late status after reconnect, close and dispose, retaining the draft between surfaces', async () => {
+    const late = deferred<ReviewerStatus>()
+    const status = vi.fn<ReviewerServices['status']>().mockImplementationOnce(() => late.promise).mockResolvedValue(health)
+    const h = setup({ status })
+    const close = h.face.open()
+    h.controller.reconnect()
+    await vi.waitFor(() => expect(h.snapshot().health).toEqual(health))
+    late.resolve({ state: 'starting', repositories: 0 })
+    await late.promise
+    expect(h.snapshot().health).toEqual(health)
+    h.face.edit('workspaceTitle', 'Shared draft')
+    close()
+    expect(h.listeners.size).toBe(0)
+    h.controller.reconnect()
+    expect(status).toHaveBeenCalledTimes(2)
+    await h.open()
+    expect(h.snapshot().fields.workspaceTitle.text).toBe('Shared draft')
+    expect(h.listeners.size).toBe(1)
+    const afterDispose = deferred<ReviewerStatus>()
+    status.mockReturnValueOnce(afterDispose.promise)
+    h.face.refresh()
+    await h.controller.dispose()
+    afterDispose.resolve({ state: 'error', repositories: 0 })
+    await afterDispose.promise
+    expect(h.snapshot().health).toEqual(health)
+    expect(h.listeners.size).toBe(0)
   })
 
-  it('keeps draft values but updates writability while scope changes', async () => {
-    const harness = mutableScope()
-    const controller = new GithubReviewerCardController(harness.scope, reviewerApi())
-    const face = controller.inject()
-
-    face.edit('workspaceTitle', 'Draft')
-    harness.publish({ writable: false })
-
-    const snapshot = face.hooks.githubReviewerCard.getSnapshot()
-    expect(snapshot.writable).toBe(false)
-    expect(snapshot.fields.workspaceTitle.text).toBe('Draft')
-    await controller.dispose()
+  it('submits structured rows and scalar edits as one revision-fenced batch, invalidating health only on acceptance', async () => {
+    const h = setup()
+    await h.open()
+    h.face.editRepository(0, 'owner', 'one')
+    h.face.addRepository()
+    h.face.editRepository(1, 'owner', 'two')
+    h.face.editRepository(1, 'repository', 'repo')
+    h.face.edit('pollIntervalMs', '60000')
+    h.face.save()
+    await vi.waitFor(() => expect(h.snapshot().dirty).toBe(false))
+    expect(h.mutate).toHaveBeenCalledWith([
+      { op: 'set', path: ['repositories'], value: ['one/repo', 'two/repo'] },
+      { op: 'set', path: ['pollIntervalMs'], value: 60000 },
+    ], 7)
+    expect(h.services.status).toHaveBeenCalledTimes(2)
+    expect(h.snapshot().saved).toBe(true)
+    h.face.edit('workspaceTitle', 'Next edit')
+    expect(h.snapshot().saved).toBe(false)
+    h.face.discard()
+    expect(h.snapshot().saved).toBe(false)
+    await h.controller.dispose()
   })
 
-  it('adopts canonical Host values after a successful save', async () => {
-    const saved = { ...value, workspaceTitle: 'Canonical title' }
-    const mutate = vi.fn(async () => successResponse(saved))
-    const controller = new GithubReviewerCardController(scope(), reviewerApi(mutate))
-    const face = controller.inject()
-
-    face.edit('workspaceTitle', '  Canonical title  ')
-    face.save()
-    await vi.waitFor(() => expect(face.hooks.githubReviewerCard.getSnapshot().dirty).toBe(false))
-
-    expect(face.hooks.githubReviewerCard.getSnapshot().fields.workspaceTitle.text).toBe('Canonical title')
-    await controller.dispose()
+  it('preserves drafts on actual ConfigForm revision conflicts and discards to the recovery view', async () => {
+    const h = setup()
+    await h.open()
+    h.face.edit('workspaceTitle', 'Draft')
+    h.publish({ revision: 8, value: { ...value, workspaceTitle: 'Elsewhere' } })
+    h.face.save()
+    await vi.waitFor(() => expect(h.snapshot().failed).toBe(true))
+    expect(h.mutate).toHaveBeenCalledWith([{ op: 'set', path: ['workspaceTitle'], value: 'Draft' }], 7)
+    expect(h.snapshot().fields.workspaceTitle.text).toBe('Draft')
+    expect(h.services.status).toHaveBeenCalledTimes(1)
+    expect(h.snapshot().saved).toBe(false)
+    h.face.discard()
+    expect(h.snapshot().fields.workspaceTitle.text).toBe('Elsewhere')
+    expect(h.snapshot().dirty).toBe(false)
+    await h.controller.dispose()
   })
 
-  it('saves an empty repository list', async () => {
-    const mutate = vi.fn(async () => successResponse())
-    const controller = new GithubReviewerCardController(scope(), reviewerApi(mutate))
-    const face = controller.inject()
-
-    face.removeRepository(0)
-    face.save()
-    await vi.waitFor(() => expect(mutate).toHaveBeenCalledTimes(1))
-
-    expect(mutate.mock.calls[0]?.[0]).toMatchObject({
-      ops: [{ op: 'set', path: ['repositories'], value: [] }],
-    })
-    await controller.dispose()
+  it('adopts canonical Host values without overwriting an edit made during a write', async () => {
+    const h = setup()
+    await h.open()
+    const pending = deferred<boolean>()
+    h.mutate.mockReturnValueOnce(pending.promise)
+    h.face.edit('workspaceTitle', '  Draft  ')
+    h.face.save()
+    await vi.waitFor(() => expect(h.snapshot().saving).toBe(true))
+    h.face.edit('pollIntervalMs', '60000')
+    h.publish({ revision: 8, value: { ...value, workspaceTitle: 'Draft' }, user: { workspaceTitle: 'Draft' } })
+    pending.resolve(true)
+    await vi.waitFor(() => expect(h.snapshot().saving).toBe(false))
+    expect(h.snapshot().fields.workspaceTitle).toMatchObject({ text: 'Draft', overridden: true })
+    expect(h.snapshot().fields.pollIntervalMs.text).toBe('60000')
+    expect(h.snapshot().saved).toBe(false)
+    h.face.save()
+    await vi.waitFor(() => expect(h.mutate).toHaveBeenCalledTimes(2))
+    expect(h.mutate).toHaveBeenLastCalledWith([{ op: 'set', path: ['pollIntervalMs'], value: 60000 }], 8)
+    await h.controller.dispose()
   })
 
-  it('blocks save while a repository row is incomplete', async () => {
-    const mutate = vi.fn(async () => successResponse())
-    const controller = new GithubReviewerCardController(scope(), reviewerApi(mutate))
-    const face = controller.inject()
-
-    face.addRepository()
-    face.editRepository(1, 'owner', 'incomplete')
-    face.save()
-    await new Promise(resolve => setTimeout(resolve, 0))
-
-    expect(face.hooks.githubReviewerCard.getSnapshot().repositories.invalid).toBe(true)
-    expect(mutate).not.toHaveBeenCalled()
-    await controller.dispose()
+  it('validates editable rows, saves an empty list, and restores inherited values with unset', async () => {
+    const h = setup()
+    await h.open()
+    h.face.addRepository()
+    h.face.save()
+    await Promise.resolve()
+    expect(h.snapshot().repositories.invalid).toBe(true)
+    expect(h.mutate).not.toHaveBeenCalled()
+    h.face.removeRepository(1)
+    h.face.removeRepository(0)
+    h.face.reset('workspaceTitle')
+    h.face.save()
+    await vi.waitFor(() => expect(h.mutate).toHaveBeenCalledOnce())
+    expect(h.mutate).toHaveBeenCalledWith([
+      { op: 'set', path: ['repositories'], value: [] }, { op: 'unset', path: ['workspaceTitle'] },
+    ] satisfies SettingsPathOpView[], 7)
+    await h.controller.dispose()
   })
 
-  it('moves model candidates and saves their priority order', async () => {
-    const configured: ReviewerSettings = {
-      ...value,
-      review: {
-        ...value.review,
-        models: [
-          { provider: 'openai', model: 'gpt' },
-          { provider: 'deepseek', model: 'chat' },
-          { provider: 'openai', model: 'mini' },
-        ],
-      },
-    }
-    const reordered: ReviewerSettings = {
-      ...configured,
-      review: {
-        ...configured.review,
-        models: [
-          { provider: 'deepseek', model: 'chat' },
-          { provider: 'openai', model: 'mini' },
-          { provider: 'openai', model: 'gpt' },
-        ],
-      },
-    }
-    const mutate = vi.fn(async () => successResponse(reordered))
-    const controller = new GithubReviewerCardController(scope({}, configured), reviewerApi(mutate))
-    const face = controller.inject()
-
-    face.moveModel(0, 2)
-    expect(face.hooks.githubReviewerCard.getSnapshot().models.rows).toEqual(reordered.review.models)
-    face.moveModel(2, 2)
-    face.moveModel(-1, 1)
-    face.save()
-    await vi.waitFor(() => expect(mutate).toHaveBeenCalledTimes(1))
-
-    expect(mutate.mock.calls[0]?.[0]).toMatchObject({
-      ops: [{ op: 'set', path: ['review', 'models'], value: reordered.review.models }],
-    })
-    await controller.dispose()
+  it('updates write access without dropping a draft and never writes when revoked or read-only', async () => {
+    const h = setup()
+    await h.open()
+    h.face.edit('workspaceTitle', 'Draft')
+    h.controller.setAccess('mutate', false)
+    h.face.save()
+    await Promise.resolve()
+    expect(h.snapshot().writable).toBe(false)
+    h.controller.setAccess('mutate', true)
+    h.publish({ writable: false })
+    h.face.save()
+    await Promise.resolve()
+    expect(h.mutate).not.toHaveBeenCalled()
+    expect(h.snapshot().fields.workspaceTitle.text).toBe('Draft')
+    await h.controller.dispose()
   })
 
-  it('loads configured models and changes model when provider changes', async () => {
-    const mutate = vi.fn(async () => successResponse())
-    const models = vi.fn(reviewerApi().llm.models)
-    const controller = new GithubReviewerCardController(scope(), reviewerApi(mutate, models))
-    const face = controller.inject()
-    await vi.waitFor(() => expect(face.hooks.githubReviewerCard.getSnapshot().modelCatalog.groups).toHaveLength(2))
-
-    face.addModel()
-    expect(face.hooks.githubReviewerCard.getSnapshot().models.rows).toEqual([{ provider: 'openai', model: 'gpt' }])
-    face.editModelProvider(0, 'deepseek')
-    expect(face.hooks.githubReviewerCard.getSnapshot().models.rows).toEqual([{ provider: 'deepseek', model: 'chat' }])
-    face.save()
-    await vi.waitFor(() => expect(mutate).toHaveBeenCalledTimes(1))
-
-    expect(mutate.mock.calls[0]?.[0]).toMatchObject({
-      ops: [{ op: 'set', path: ['review', 'models'], value: [{ provider: 'deepseek', model: 'chat' }] }],
-    })
-    await controller.dispose()
+  it('retains the prior model directory on transient failure, but clears it on permission loss', async () => {
+    const h = setup()
+    await h.open()
+    h.catalog.mockResolvedValueOnce({ ok: false, error: new RemoteError('gateway/internal', 'offline', {}) })
+    await h.controller.refreshModelCatalog()
+    expect(h.snapshot().modelCatalog).toMatchObject({ error: 'offline', groups })
+    h.face.addModel()
+    h.face.addModel()
+    h.face.editModelProvider(0, 'deepseek')
+    h.face.moveModel(0, 1)
+    h.face.save()
+    await vi.waitFor(() => expect(h.mutate).toHaveBeenCalledWith([
+      { op: 'set', path: ['review', 'models'], value: [{ provider: 'openai', model: 'gpt' }, { provider: 'deepseek', model: 'chat' }] },
+    ], 7))
+    h.controller.setAccess('models', false)
+    expect(h.snapshot().modelCatalog.groups).toEqual([])
+    h.face.retryModels()
+    expect(h.catalog).toHaveBeenCalledTimes(2)
+    await h.controller.dispose()
   })
 
-  it('keeps the last model catalog when a refresh fails', async () => {
-    const models = vi.fn()
-      .mockResolvedValueOnce(reviewerApi().llm.models())
-      .mockResolvedValueOnce({ id: 2, result: { ok: false, error: { code: 'failed', message: 'offline' } } })
-    const controller = new GithubReviewerCardController(scope(), reviewerApi(undefined, models))
-    const face = controller.inject()
-    await vi.waitFor(() => expect(face.hooks.githubReviewerCard.getSnapshot().modelCatalog.groups).toHaveLength(2))
-
-    await controller.refreshModelCatalog()
-
-    const catalog = face.hooks.githubReviewerCard.getSnapshot().modelCatalog
-    expect(catalog.groups).toHaveLength(2)
-    expect(catalog.error).toBe('offline')
-    await controller.dispose()
-  })
-
-  it('uses unset to restore a field to the composition base', async () => {
-    const mutate = vi.fn(async () => successResponse())
-    const controller = new GithubReviewerCardController(scope({ workspaceTitle: 'Custom' }), reviewerApi(mutate))
-    const face = controller.inject()
-
-    face.reset('workspaceTitle')
-    face.save()
-    await vi.waitFor(() => expect(mutate).toHaveBeenCalledTimes(1))
-
-    expect(mutate.mock.calls[0]?.[0]).toMatchObject({
-      ops: [{ op: 'unset', path: ['workspaceTitle'] }],
-      expectedRevision: 7,
-    })
-    await controller.dispose()
-  })
-
-  it('lazy-loads the repository catalog once without touching staged rows or dirty state', async () => {
-    let resolveCatalog: ((value: { repositories: Array<{ owner: string; repository: string; fullName: string; private: boolean }> }) => void) | undefined
-    const loadCatalog = vi.fn(() => new Promise<{ repositories: Array<{ owner: string; repository: string; fullName: string; private: boolean }> }>((resolve) => {
-      resolveCatalog = resolve
-    }))
-    const controller = new GithubReviewerCardController(scope(), reviewerApi(), loadCatalog)
-    const face = controller.inject()
-
-    face.ensureRepositoryCatalog()
-    face.ensureRepositoryCatalog()
-    face.editRepository(0, 'repository', 'draft')
-    expect(loadCatalog).toHaveBeenCalledTimes(1)
-    resolveCatalog?.({ repositories: [{ owner: 'owner', repository: 'repo', fullName: 'owner/repo', private: false }] })
-    await vi.waitFor(() => expect(face.hooks.githubReviewerCard.getSnapshot().repositoryCatalog.loaded).toBe(true))
-
-    const snapshot = face.hooks.githubReviewerCard.getSnapshot()
-    expect(snapshot.repositories.rows).toEqual([{ owner: 'owner', repository: 'draft' }])
-    expect(snapshot.dirty).toBe(true)
-    controller.invalidateRepositoryCatalog()
-    const invalidated = face.hooks.githubReviewerCard.getSnapshot()
-    expect(invalidated.repositoryCatalog).toEqual({ loading: false, loaded: false, error: null, repositories: [] })
-    expect(invalidated.repositories.rows).toEqual([{ owner: 'owner', repository: 'draft' }])
-    expect(invalidated.dirty).toBe(true)
-    await controller.dispose()
-  })
-
-  it('reports repository catalog failure without affecting manual edits or retry', async () => {
-    const loadCatalog = vi.fn()
-      .mockResolvedValueOnce({
-        repositories: [{ owner: 'old', repository: 'repo', fullName: 'old/repo', private: false }],
-      })
-      .mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce({ repositories: [] })
-    const controller = new GithubReviewerCardController(scope(), reviewerApi(), loadCatalog)
-    const face = controller.inject()
-
-    face.ensureRepositoryCatalog()
-    await vi.waitFor(() => expect(face.hooks.githubReviewerCard.getSnapshot().repositoryCatalog.loaded).toBe(true))
-    face.retryRepositoryCatalog()
-    await vi.waitFor(() => expect(face.hooks.githubReviewerCard.getSnapshot().repositoryCatalog.error).toBe('offline'))
-    expect(face.hooks.githubReviewerCard.getSnapshot().repositoryCatalog.repositories).toEqual([])
-    face.ensureRepositoryCatalog()
-    expect(loadCatalog).toHaveBeenCalledTimes(2)
-    face.editRepository(0, 'owner', 'manual')
-    expect(face.hooks.githubReviewerCard.getSnapshot().repositories.rows[0]?.owner).toBe('manual')
-
-    face.retryRepositoryCatalog()
-    await vi.waitFor(() => expect(face.hooks.githubReviewerCard.getSnapshot().repositoryCatalog.loaded).toBe(true))
-    expect(loadCatalog).toHaveBeenCalledTimes(3)
-    await controller.dispose()
-  })
-
-  it('fences late repository catalog generations', async () => {
-    const resolvers: Array<(value: { repositories: Array<{ owner: string; repository: string; fullName: string; private: boolean }> }) => void> = []
-    const loadCatalog = vi.fn(() => new Promise<{ repositories: Array<{ owner: string; repository: string; fullName: string; private: boolean }> }>((resolve) => {
-      resolvers.push(resolve)
-    }))
-    const controller = new GithubReviewerCardController(scope(), reviewerApi(), loadCatalog)
-    const face = controller.inject()
-
-    const first = controller.refreshRepositoryCatalog()
-    const second = controller.refreshRepositoryCatalog()
-    resolvers[1]?.({ repositories: [{ owner: 'new', repository: 'repo', fullName: 'new/repo', private: false }] })
-    await second
-    resolvers[0]?.({ repositories: [{ owner: 'stale', repository: 'repo', fullName: 'stale/repo', private: false }] })
-    await first
-
-    expect(face.hooks.githubReviewerCard.getSnapshot().repositoryCatalog.repositories[0]?.owner).toBe('new')
-    face.editRepository(0, 'owner', 'manual')
-    expect(face.hooks.githubReviewerCard.getSnapshot().repositories.rows[0]?.owner).toBe('manual')
-    await controller.dispose()
-  })
-
-  it('preserves a draft when the Host rejects the batch', async () => {
-    const mutate = vi.fn(async () => ({
-      id: 1,
-      result: { ok: false as const, error: { code: 'settings-conflict', message: 'conflict' } },
-    }))
-    const controller = new GithubReviewerCardController(scope(), reviewerApi(mutate))
-    const face = controller.inject()
-
-    face.edit('workspaceTitle', 'Draft title')
-    face.save()
-    await vi.waitFor(() => expect(face.hooks.githubReviewerCard.getSnapshot().failed).toBe(true))
-
-    const state = face.hooks.githubReviewerCard.getSnapshot()
-    expect(state.dirty).toBe(true)
-    expect(state.fields.workspaceTitle.text).toBe('Draft title')
-    await controller.dispose()
+  it('lazy-loads repositories, aborts old generations and keeps manual drafts on failure', async () => {
+    const late = deferred<RepositoryCatalog>()
+    const repositories = vi.fn<ReviewerServices['repositories']>().mockReturnValueOnce(late.promise)
+      .mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ repositories: [] })
+    const h = setup({ repositories })
+    await h.open()
+    expect(repositories).not.toHaveBeenCalled()
+    h.face.ensureRepositoryCatalog()
+    h.face.ensureRepositoryCatalog()
+    h.face.editRepository(0, 'owner', 'manual')
+    h.face.retryRepositoryCatalog()
+    await vi.waitFor(() => expect(h.snapshot().repositoryCatalog.error).toBe('offline'))
+    expect(repositories.mock.calls[0]?.[0]?.aborted).toBe(true)
+    late.resolve({ repositories: [{ owner: 'old', repository: 'repo', fullName: 'old/repo', private: false }] })
+    await late.promise
+    h.face.ensureRepositoryCatalog()
+    expect(repositories).toHaveBeenCalledTimes(2)
+    h.face.retryRepositoryCatalog()
+    await vi.waitFor(() => expect(h.snapshot().repositoryCatalog.loaded).toBe(true))
+    expect(h.snapshot().repositoryCatalog.repositories).toEqual([])
+    h.controller.setAccess('repositories', false)
+    h.face.ensureRepositoryCatalog()
+    expect(repositories).toHaveBeenCalledTimes(3)
+    expect(h.snapshot().repositories.rows[0]?.owner).toBe('manual')
+    await h.controller.dispose()
   })
 })
