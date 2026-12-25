@@ -8,6 +8,10 @@ import { ToolCallId, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { AgentRunner } from '../src/agent-runner.ts'
+import { AccountPoller } from '../src/poller.ts'
+import { GitHubClient } from '../src/github/client.ts'
+import { emptyCursorState } from '../src/github/cursor.ts'
+import { DEFAULT_REVIEW_INSTRUCTIONS } from '../src/default-instructions.ts'
 import type { ResolvedAccountConfig } from '../src/config.ts'
 import type { McpHost, RawMcpTool } from '../src/github/mcp-host.ts'
 import type { PullRequest } from '../src/github/model.ts'
@@ -124,6 +128,77 @@ class ScriptedAdapter extends LlmAdapter {
 }
 
 describe('AgentRunner against the real harness agent loop', () => {
+  it('records one native instruction injection per review, refreshes its source and never injects into /bot', async () => {
+    const { ctx, runner, dispose } = await composeSpine()
+    const signal = new AbortController().signal
+    const tokenSource = { token: async () => 'test' }
+    const seen: GenerateOptions[] = []
+    const repository = 'owner/repo@main:.github/review_instructions.md'
+    const configured = 'config:github-reviewer.reviewer.review.defaultInstructions'
+    const builtin = 'built-in:default-review-instructions'
+    const cases = [
+      { file: 'Check {{literal}} and ${{ github.sha }}.', fallback: 'unused', source: repository },
+      { file: 'Updated guidelines', fallback: 'unused', source: repository },
+      { file: null, fallback: 'Configured {{example}}', source: configured },
+      { file: ' \n\t', fallback: 'Fallback for empty files', source: configured },
+      { file: null, fallback: '', source: builtin },
+      { file: '', fallback: '', source: builtin },
+    ]
+    const config = { ...account, review: { ...account.review } }
+    let index = 0
+    const refs: string[] = []
+    const client = new GitHubClient('https://api.github.com', tokenSource, async input => {
+      const url = new URL(String(input))
+      const sha = `head-${index}`
+      if (url.pathname === '/repos/owner/repo/pulls') return Response.json([{
+        ...pr, head: { ...pr.head, sha }, base: { ...pr.base, repo: { full_name: 'owner/repo' } },
+      }])
+      if (url.pathname === '/repos/owner/repo/contents/.github/review_instructions.md') {
+        refs.push(url.searchParams.get('ref')!)
+        const { file } = cases[index]
+        return file === null ? new Response('', { status: 404 })
+          : Response.json({ type: 'file', encoding: 'base64', content: Buffer.from(file).toString('base64') })
+      }
+      if (url.pathname === '/graphql') return Response.json({ data: { repository: { pullRequest: {
+        number: pr.number, headRefOid: sha, state: 'OPEN', isDraft: false, repository: { nameWithOwner: 'owner/repo' },
+        reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+      } } } })
+      if (url.pathname.endsWith('/comments') || url.pathname.endsWith('/reviews')) return Response.json([])
+      throw new Error(`Unexpected request: ${url.pathname}`)
+    })
+    let cursor = emptyCursorState()
+    const poller = new AccountPoller({ accountName: config.name, account: config, client, driver: runner, tokenSource,
+      store: { load: async () => cursor, save: async state => { cursor = state } }, logger: silentLogger() })
+    try {
+      const stop = () => [...textChunks(0, 'Done.'), ...finish('stop')]
+      ctx.llm.registerAdapter(['deepseek'], new ScriptedAdapter(Array(cases.length + 1).fill(stop), options => seen.push(options)))
+      for (const c of cases) {
+        config.review.defaultInstructions = c.fallback
+        await poller.pollOnce(signal)
+        expect(seen).toHaveLength(index + 1)
+        const messages = seen[index].messages
+        const injected = messages.filter(m => m.source.kind === 'github-reviewer')
+        expect(injected).toHaveLength(index + 1)
+        const latest = injected.at(-1)!
+        expect(latest.source).toMatchObject({ form: 'instructions', source: c.source })
+        const expected = c.file?.trim() || c.fallback || DEFAULT_REVIEW_INSTRUCTIONS
+        expect(latest.content[0]).toMatchObject({ type: 'text', text: expect.stringContaining(expected) })
+        const ordinary = messages.filter(m => m.source.kind === 'user').at(-1)!
+        expect(messages.indexOf(latest)).toBeLessThan(messages.indexOf(ordinary))
+        expect(JSON.stringify(ordinary.content)).not.toContain(c.source)
+        expect(JSON.stringify(messages)).not.toContain('unused')
+        index++
+      }
+      expect(refs).toEqual(['main', 'main', 'main', 'base-sha', 'main', 'main', 'base-sha', 'main'])
+      await runner.driveChat(pr, 'Explain the result', signal)
+      expect(ctx.sessions.list()).toHaveLength(1)
+      const log = await ctx.sessions.list()[0].readEvents()
+      const records = log.flatMap(e => e.type === 'user/message' && e.data.source.kind === 'github-reviewer' ? [e.data] : [])
+      expect(records.map(m => m.source)).toMatchObject(cases.map(c => ({ kind: 'github-reviewer', form: 'instructions', source: c.source })))
+      expect(records.map(m => m.id)).toEqual(seen.at(-1)!.messages.filter(m => m.source.kind === 'github-reviewer').map(m => m.id))
+    } finally { await poller.dispose(); await dispose() }
+  })
+
   it('registers local tools before the first turn and binds decisions to each review, never chat', async () => {
     const { ctx, runner, call, dispose } = await composeSpine()
     const seen: GenerateOptions[] = []
@@ -202,13 +277,17 @@ describe('AgentRunner against the real harness agent loop', () => {
 
       const outcome = await runner.driveReview(pr, { text: 'Check security first.', source: 'owner/repo@main' }, new AbortController().signal)
 
-      // The complete review system prompt reached the model.
+      // The review policy reached the model as a separate durable context.
       expect(seen).toHaveLength(2)
       const first = seen[0].messages[0]
       expect(first.role).toBe('system')
       const prompt = first.content.filter(block => block.type === 'text').map(block => block.text).join('')
-      expect(prompt).toContain('Check security first.')
       expect(prompt).toContain('Trust boundary')
+      expect(prompt).not.toContain('Check security first.')
+      const instructionMessage = seen[0].messages.find(message => message.source.kind === 'github-reviewer')
+      expect(instructionMessage?.role).toBe('user')
+      expect(instructionMessage?.source).toMatchObject({ kind: 'github-reviewer', form: 'instructions', source: 'owner/repo@main' })
+      expect(instructionMessage?.content[0]).toMatchObject({ type: 'text', text: expect.stringContaining('Check security first.') })
       // The review user prompt was the turn's user message.
       expect(seen[0].messages.some(message => message.role === 'user'
         && message.content.some(block => block.type === 'text' && block.text.includes('<pull_request>')))).toBe(true)

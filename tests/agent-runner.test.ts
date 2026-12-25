@@ -390,7 +390,7 @@ describe('AgentRunner setup world', () => {
     await runner.dispose()
   })
 
-  it('switches the section text between the review and chat prompts by turn flow', async () => {
+  it('switches the system section between the review and chat flows', async () => {
     const world = makeWorld()
     const { runner } = makeRunner(world)
     const signal = new AbortController().signal
@@ -410,7 +410,8 @@ describe('AgentRunner setup world', () => {
       instructions: { text: 'Check security first.', source: 'x' },
       host: {} as McpHost,
     }
-    expect(provider()).toContain('Check security first.')
+    expect(provider()).toContain('separate durable context message')
+    expect(provider()).not.toContain('Check security first.')
 
     runner.slot.current = { ...runner.slot.current, flow: 'chat', instructions: undefined }
     expect(provider()).toContain('responding to a comment on GitHub pull request')

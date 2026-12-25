@@ -251,7 +251,7 @@ export class AccountPoller {
   ): Promise<ReviewInstructions | undefined> {
     try {
       const outcome = await this.deps.client.reviewInstructions(pr, signal)
-      if (outcome.ok && outcome.instructions !== undefined) return outcome.instructions
+      if (outcome.ok && outcome.instructions !== undefined && outcome.instructions.text.trim() !== '') return outcome.instructions
     } catch (error) {
       this.logger.warn(`read github review instructions failed repo=${fullName(pr.base.repo)} number=${pr.number} head=${shortSHA(pr.head.sha)}: ${String(error)}`)
       return undefined

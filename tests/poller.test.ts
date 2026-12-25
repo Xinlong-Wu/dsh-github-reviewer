@@ -364,6 +364,21 @@ describe('AccountPoller review flow', () => {
     await poller.dispose()
   })
 
+  it('treats a blank repository instruction file as missing and falls back', async () => {
+    const c = fakeClient()
+    c.prs = [pr]
+    const { driver, reviewCalls } = fakeDriver()
+    const lines: string[] = []
+    const poller = buildPoller(c, driver, lines, { text: ' \n\t ', source: 'owner/repo@main' }, 'review carefully')
+
+    await poller.pollOnce(signal)
+    await poller.dispose()
+
+    expect(reviewCalls).toHaveLength(1)
+    expect(reviewCalls[0].instructions.text).toBe('review carefully')
+    expect(reviewCalls[0].instructions.source).toMatch(/^config:github-reviewer\..+\.review\.defaultInstructions$/)
+  })
+
   it('backs off repeated failures against the same head SHA and retries after a new push', async () => {
     const c = fakeClient()
     c.prs = [pr]

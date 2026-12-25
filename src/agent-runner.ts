@@ -30,6 +30,29 @@ import { buildChatSystemPrompt, buildReviewSystemPrompt, buildReviewUserPrompt }
 import type { PollLogger } from './logger.ts'
 import { sessionKeyPrefix } from './session-key.ts'
 
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'github-reviewer': {
+      kind: 'github-reviewer'
+      form: 'instructions'
+      source: string
+    }
+  }
+}
+
+function reviewerInstructionMessage(instructions: ReviewInstructions) {
+  const source = instructions.source
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;')
+  return createUserMessage({
+    content: [{ type: 'text', text: `<review_instructions source="${source}">\n${instructions.text.trim()}\n</review_instructions>` }],
+    source: { kind: 'github-reviewer', form: 'instructions', source: instructions.source },
+  })
+}
+
 /** Runtime dependencies of one account's agent runner. */
 export interface AgentRunnerDeps {
   accountName: string
@@ -198,6 +221,7 @@ export class AgentRunner {
       host = await this.connectHost(token, turnSignal)
       firstSeq = agent.session.seq
       this.slot.current = { pr, flow, state, host, signal: turnSignal, ...review === undefined ? {} : { review }, ...instructions === undefined ? {} : { instructions } }
+      if (instructions !== undefined) agent.inject(reviewerInstructionMessage(instructions))
       this.deps.logger.debug(`using shared github pr session repo=${pr.base.repo.owner}/${pr.base.repo.name} number=${pr.number} flow=${flow}`)
       agent.followup(createUserMessage({
         content: [{ type: 'text', text: userText }],
