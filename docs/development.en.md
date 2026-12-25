@@ -14,6 +14,8 @@ npm run build
 
 Both `typecheck` and `build` first run `scripts/generate-typert.mjs`, which creates a temporary synthetic workspace and emits the Host Remote artifacts under `lib/typert.host.*` and `lib/typert.remote-client.*`. Do not edit those generated files by hand.
 
+The client targets the DSH `0.3.0-rc.5` `sidebar.panellist` and `main` slots and shares the default entry's ConfigForm with Settings. Integration tests use a scripted model and in-memory GitHub tool responses; no GitHub credential is required.
+
 ## Known Limitations and Deferred Work
 
 - The cursor lives in the harness storage domain; with a single-host JSON-file backend, two hosts running the same account would still poll twice. PR sessions are durable through the harness, but review *triggers* are not (LingoBridge keeps both in its per-account store).

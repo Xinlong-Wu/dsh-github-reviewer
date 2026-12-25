@@ -14,23 +14,29 @@ A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) plugin tha
 - Polls configured repositories for open pull requests; draft PRs are skipped.
 - Authenticates as a GitHub App (RS256 app JWT → short-lived installation tokens, cached until near expiry) or with a personal access token (PAT mode).
 - Reviews a PR when it first appears or when its `head.sha` changes; unchanged PRs are tracked in a per-account cursor record in the storage domain and not reviewed again.
-- Reads trusted review instructions only from `.github/review_instructions.md` in the base repository (base branch, then base SHA). If the file is missing and `defaultInstructions` is configured, that text is used; otherwise the PR is marked `missing_instructions` and retried only after the head SHA changes.
+- The review Agent may skip a SHA with no new findings or pause a PR's automatic reviews; an authorized `/review` command clears the pause and forces the latest commit to be checked.
+- Before writing, the reviewer reads issue comments, historical reviews, and review threads, using `isResolved` / `isOutdated` to avoid duplicate findings and replying to an existing thread when new evidence warrants it.
+- Reads trusted review instructions only from `.github/review_instructions.md` in the base repository (base branch, then base SHA). If the file is missing, configured `defaultInstructions` takes precedence; when it is blank, built-in review guidance is used so the PR is still reviewed and commented. Historical `missing_instructions` cursors are migrated on the next poll.
 - **One harness Agent and session per PR.** Reviews and `/bot` chats on the same PR run in the same session, so the loop replays the PR's full conversation history — the model remembers earlier findings and discussions. Sessions persist across restarts through `sessionPersistence` when a provider is mounted, and the reviewer resumes the existing session instead of starting a fresh one.
 - Runs the review through the real agent loop: the review system prompt is registered as a `complete` system-prompt section on the PR agent, and the guarded GitHub tools are registered as scoped harness tools, so the loop's logging, checkpoints, and compaction all apply.
 - Spawns a fresh per-turn GitHub MCP server (`github-mcp-server`) over stdio, injecting the installation token as `GITHUB_PERSONAL_ACCESS_TOKEN` and the configured web URL as `GITHUB_HOST`; tool schemas are discovered once per process and cached.
 - Guards every tool call: calls must target the current PR, reads are limited to allowed methods and refs, and writes are limited to the `create` → inline comments → `submit_pending(event=COMMENT)` pending-review workflow.
 - Handles comment commands on already-processed PRs: `/review` triggers a re-review, `/bot <message>` continues the PR conversation and posts the reply to the issue thread or the review thread it answered.
 - Interrupted reviews resume: the `reviewing` cursor state re-triggers the review after a restart and continues the remaining work from the persisted session.
-- The default instance can expose a Web settings card whose saves hot-restart only the internal reviewer runtime. Settings, workspace, and Client UI are optional injected companions, so their absence does not stop the Host reviewer.
+- The sidebar panel has **Review sessions** and **Settings** tabs. Saving repository, model, or review preferences updates only the reviewer. Credentials, server URLs and MCP process settings stay on the Host.
 - Sanitizes untrusted PR title/body text before prompt placement (HTML comments/hidden attributes, invisible/control characters, markdown image alt text, markdown link titles, GitHub token-like strings).
 
-## Quick start
+## Open this branch in DSH
 
 ```sh
-dsh plugin --profile web add dsh-github-reviewer
+npm ci
+npm run build
+npm pack
 ```
 
-Installation adds the bundle to the web profile and registers one enabled `github-reviewer` instance; `uiSettings` also defaults to `true`. Before the next restart, complete authentication and MCP configuration by `id` in the profile's `cordis.patch.yml`, and add repositories as needed (no `disabled: false` or `uiSettings: true` is required; see [Deployment and Mounting](docs/deploy.en.md)). The **GitHub Reviewer** settings card starts collapsed and edits repositories as owner (organization or user)/repository rows. Focusing a field loads repositories accessible to the configured GitHub credential and offers searchable suggestions without disabling free text; catalog failures and manually entered values outside the catalog never block editing or saving. Add/remove actions remain icon-only, and review candidates come from DSH's configured provider/model catalog. Candidates are prioritized from top to bottom and can be reordered by dragging. Repositories may be empty; the reviewer stays running but polls nothing.
+1. In DSH **Plugins → Add plugin**, install the absolute path to the resulting `.tgz` and enable it. Use the local package, not the npm package name, to try this branch on DSH `0.3.0-rc.5`.
+2. Open **GitHub Reviewer** in the left sidebar. The first tab lists visible review sessions by last update. Select an unarchived PR to open its conversation. Use **Settings** to view worker status and edit repositories, polling, and model priorities. Opening the panel does not start a review.
+3. For live reviews, configure GitHub authentication and the MCP server for the `github-reviewer` entry as described in [Deployment](docs/deploy.en.md). With no repositories, nothing is polled. With repositories configured, the worker can make model calls and post `COMMENT` reviews using your GitHub identity.
 
 ## Documentation
 

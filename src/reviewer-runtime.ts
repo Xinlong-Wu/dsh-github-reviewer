@@ -1,42 +1,50 @@
-/** One replaceable GitHub reviewer runtime generation. */
+/** One replaceable GitHub reviewer runtime generation, owned by the controller. */
 
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
-import type {} from '@deepseek-ai/dsh-storage-domain'
 import { AgentRunner } from './agent-runner.ts'
 import type { ResolvedAccountConfig } from './config.ts'
-import { cursorDomainSpec, StorageDomainCursorStore } from './cursor-store.ts'
+import { acquireCursorStore } from './cursor-store.ts'
 import { AppTokenSource, StaticTokenSource } from './github/auth.ts'
-import type { TokenSource } from './github/auth.ts'
 import { GitHubClient } from './github/client.ts'
 import type { PollLogger } from './logger.ts'
 import type { AccessibleRepository } from './repository-catalog-contract.ts'
+import type { ReviewOutcomes } from './repository-catalog-contract.ts'
 import { AccountPoller } from './poller.ts'
 
-interface RuntimePluginConfig {
-  account: ResolvedAccountConfig
-  logger: PollLogger
-  generation: number
-  tokenSource: TokenSource
-  client: GitHubClient
-  onSessionReady: (sessionId: SessionId, workspaceDir: string) => void
-}
+export class ReviewerRuntime {
+  private disposal?: Promise<void>
+  private readonly catalogLifetime = new AbortController()
 
-interface RuntimeFiber {
-  dispose(): Promise<void>
-}
+  private constructor(
+    readonly config: ResolvedAccountConfig,
+    readonly generation: number,
+    private readonly client: GitHubClient,
+    private readonly poller: AccountPoller,
+    private readonly closeStore: () => Promise<void>,
+  ) {}
 
-const RuntimePlugin = {
-  name: 'github-reviewer-runtime',
-  async apply(ctx: Context, options: RuntimePluginConfig): Promise<void> {
-    const { account, logger, generation, tokenSource, client, onSessionReady } = options
-    const domain = await ctx.storageDomain.open(cursorDomainSpec)
+  /** Start one initialized generation unless its owning plugin is tearing down. */
+  static async start(
+    ctx: Context,
+    account: ResolvedAccountConfig,
+    logger: PollLogger,
+    generation: number,
+    onSessionReady: (sessionId: SessionId, workspaceDir: string) => void,
+    signal: AbortSignal,
+  ): Promise<ReviewerRuntime> {
+    const tokenSource = account.personalAccessToken !== ''
+      ? new StaticTokenSource(account.personalAccessToken)
+      : await AppTokenSource.fromFile(account.appId, account.installationId, account.privateKeyPath, account.baseUrl)
+    signal.throwIfAborted()
+    const client = new GitHubClient(account.baseUrl, tokenSource)
+    const lease = await acquireCursorStore(ctx.storageDomain, account.name)
     try {
-      const store = new StorageDomainCursorStore(domain.table('accounts'), account.name)
-      await store.load()
+      await lease.store.load()
+      signal.throwIfAborted()
       const sessionPersistence = ctx.get('sessionPersistence')
       const sessionTitle = ctx.get('sessionTitle')
       const llm = ctx.get('llm')
@@ -54,79 +62,29 @@ const RuntimePlugin = {
         logger,
       })
       const poller = new AccountPoller({
-        accountName: account.name,
-        account,
-        client,
-        tokenSource,
-        store,
-        driver: runner,
-        logger,
+        accountName: account.name, account, client, tokenSource, store: lease.store, driver: runner, logger,
       })
-      ctx.effect(() => {
-        poller.start()
-        logger.info(
-          `starting github reviewer generation=${generation} account=${account.name}`
-          + ` repos=${account.repositories.length} poll_interval_ms=${account.pollIntervalMs}`,
-        )
-        return async () => {
-          await poller.dispose()
-          await domain.close()
-          logger.info(`stopped github reviewer generation=${generation} account=${account.name}`)
-        }
-      }, `github-reviewer.runtime.${account.name}.${generation}`)
+      logger.info(`github reviewer generation=${generation} account=${account.name} repos=${account.repositories.length}`)
+      if (account.repositories.length > 0) poller.start()
+      return new ReviewerRuntime(account, generation, client, poller, lease.release)
     } catch (error) {
-      await domain.close()
+      await lease.release()
       throw error
     }
-  },
-}
-
-/** A started runtime generation owned through one child Cordis fiber. */
-export class ReviewerRuntime {
-  private constructor(
-    readonly config: ResolvedAccountConfig,
-    readonly generation: number,
-    private readonly fiber: RuntimeFiber,
-    private readonly client: GitHubClient,
-    private readonly catalogAuthentication: 'user' | 'installation',
-  ) {}
-
-  /** Start one fully initialized runtime generation. */
-  static async start(
-    ctx: Context,
-    config: ResolvedAccountConfig,
-    logger: PollLogger,
-    generation: number,
-    onSessionReady: (sessionId: SessionId, workspaceDir: string) => void,
-  ): Promise<ReviewerRuntime> {
-    const catalogAuthentication = config.personalAccessToken !== '' ? 'user' : 'installation'
-    const tokenSource = config.personalAccessToken !== ''
-      ? new StaticTokenSource(config.personalAccessToken)
-      : await AppTokenSource.fromFile(
-          config.appId,
-          config.installationId,
-          config.privateKeyPath,
-          config.baseUrl,
-        )
-    const client = new GitHubClient(config.baseUrl, tokenSource)
-    const fiber = await ctx.plugin(RuntimePlugin, {
-      account: config,
-      logger,
-      generation,
-      tokenSource,
-      client,
-      onSessionReady,
-    })
-    return new ReviewerRuntime(config, generation, fiber, client, catalogAuthentication)
   }
 
-  /** List repositories visible to this committed runtime generation's credential. */
-  async listAccessibleRepositories(signal?: AbortSignal): Promise<AccessibleRepository[]> {
-    return await this.client.listAccessibleRepositories(this.catalogAuthentication, signal)
+  /** List repositories visible to this generation's credential (also works when idle). */
+  listAccessibleRepositories(signal?: AbortSignal): Promise<AccessibleRepository[]> {
+    const lifetime = this.catalogLifetime.signal
+    return this.client.listAccessibleRepositories(this.config.personalAccessToken !== '' ? 'user' : 'installation',
+      signal === undefined ? lifetime : AbortSignal.any([signal, lifetime]))
   }
 
-  /** Stop the runtime and wait until every owned resource is quiescent. */
+  outcomes(sessionIds: readonly string[]): Promise<ReviewOutcomes> { return this.poller.outcomes(sessionIds) }
+
+  /** Close this account's lease only after every poll and active review has stopped. */
   dispose(): Promise<void> {
-    return this.fiber.dispose()
+    this.catalogLifetime.abort()
+    return this.disposal ??= this.poller.dispose().finally(this.closeStore)
   }
 }

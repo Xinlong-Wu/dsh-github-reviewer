@@ -1,118 +1,144 @@
-// @vitest-environment jsdom
-
+import { Context, Service } from '@deepseek-ai/cordis'
+import type { ClientRemote } from '@deepseek-ai/dsh-api-remotes/client'
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
+import type { AccessEffect } from '@deepseek-ai/dsh-api-remote-access/client'
+import { whenAllowed } from '@deepseek-ai/dsh-api-remote-access/src/client/when-allowed.ts'
+import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import { describe, expect, it, vi } from 'vitest'
-
-vi.mock('@deepseek-ai/dsh-client-ui-primitives', async () => {
-  const runtime = await import('react')
-  const Icon = () => runtime.createElement('svg')
-  return { IconChevronDownOutline14: Icon, IconPlusOutline16: Icon, IconTrashOutline16: Icon }
-})
-
-vi.mock('@deepseek-ai/dsh-client-runtime/client', () => ({
-  createSnapshotStore<T>(initial: T) {
-    let snapshot = structuredClone(initial)
-    const listeners = new Set<() => void>()
-    return {
-      getSnapshot: () => snapshot,
-      subscribe(listener: () => void) {
-        listeners.add(listener)
-        return () => { listeners.delete(listener) }
-      },
-      update(recipe: (draft: T) => void) {
-        const next = structuredClone(snapshot)
-        recipe(next)
-        snapshot = next
-        for (const listener of listeners) listener()
-      },
-    }
-  },
-}))
-
-import { apply } from '../src/client/index.ts'
+import * as plugin from '../src/client/index.ts'
+import type { GithubReviewerCardFace } from '../src/client/controller.ts'
+import { en, zh } from '../src/client/locales.ts'
 import type { ReviewerSettings } from '../src/settings-contract.ts'
 
 const value: ReviewerSettings = {
-  pollIntervalMs: 120_000,
-  repositories: [],
-  workspaceDir: '/tmp/reviewer',
-  workspaceTitle: 'GithubReviewer',
-  review: {
-    maxToolCalls: 30,
-    toolTimeoutMs: 30_000,
-    toolResultLimit: 60_000,
-    timeoutMs: 900_000,
-    defaultInstructions: '',
-    commandAuthorAssociations: ['OWNER'],
-    models: [],
-  },
+  pollIntervalMs: 120000, repositories: [], workspaceDir: '', workspaceTitle: 'GithubReviewer',
+  review: { maxToolCalls: 30, toolTimeoutMs: 30000, toolResultLimit: 60000, timeoutMs: 900000,
+    defaultInstructions: '', commandAuthorAssociations: ['OWNER'], models: [] },
 }
 
-describe('github-reviewer Client apply', () => {
-  it('loads and refreshes the model catalog and disposes every invalidation', async () => {
-    const models = vi.fn(async () => ({
-      id: 1,
-      result: { ok: true as const, value: { groups: [], failures: [] } },
-    }))
-    const handlers = new Map<string, (...args: unknown[]) => void>()
-    const mountDispose = vi.fn()
-    const remoteDisposers = [vi.fn(), vi.fn()]
-    let remoteIndex = 0
-    const connectionDispose = vi.fn()
-    const effects: Array<() => void | Promise<void>> = []
-    const register = vi.fn(() => vi.fn())
-    const ctx = {
-      settingsScope: {
-        bind: () => ({
-          getSnapshot: () => ({
-            status: 'ready', value, base: value, user: {}, revision: 1, writable: true, mode: 'host',
-          }),
-          subscribe: () => () => {},
-        }),
-      },
-      get: (name: string) => name === 'connection'
-        ? { api: { settings: { mutate: vi.fn() }, llm: { models } } }
-        : undefined,
-      effect: (install: () => void | (() => void | Promise<void>)) => {
-        const dispose = install()
-        if (typeof dispose === 'function') effects.push(dispose)
-      },
-      remote: {
-        $mount: vi.fn(async () => mountDispose),
-        githubReviewerCatalog: {
-          repositories: vi.fn(async () => ({ ok: true as const, value: { repositories: [] } })),
-        },
-        $on: (event: string, handler: (...args: unknown[]) => void) => {
-          handlers.set(event, handler)
-          return remoteDisposers[remoteIndex++]
-        },
-      },
-      on: (event: string, handler: (...args: unknown[]) => void) => {
-        handlers.set(event, handler)
-        return connectionDispose
-      },
-      locale: { register: vi.fn(() => vi.fn()) },
-      slots: {
-        inject: (_name: string, install: () => unknown) => { install(); return vi.fn() },
-        register,
-      },
+interface Registration { name: string; key?: string; id?: string; label?: () => string; inject?: () => GithubReviewerCardFace & { openReviewSession(id: string): void } }
+
+/** Use real Cordis fiber/permission effects: fake only the browser shell and transport. */
+function harness() {
+  const root = new Context()
+  const slots = new Map<string, Registration>()
+  const permissions = new Map<string, { allowed: boolean; listeners: Set<() => void> }>()
+  const current = (key: string) => {
+    const grant = permissions.get(key) ?? { allowed: true, listeners: new Set<() => void>() }
+    permissions.set(key, grant)
+    return grant
+  }
+  function allow(key: string, allowed: boolean) {
+    const grant = current(key)
+    grant.allowed = allowed
+    for (const listener of grant.listeners) listener()
+  }
+  class Access extends Service {
+    constructor(ctx: Context) { super(ctx, 'remoteAccess') }
+    whenAccess(key: string, install: () => AccessEffect) {
+      const grant = current(key)
+      return whenAllowed(this.ctx, {
+        getSnapshot: () => grant.allowed,
+        subscribe(fn) { grant.listeners.add(fn); return () => { grant.listeners.delete(fn) } },
+      }, install, key)
     }
+  }
+  class Slots extends Service {
+    constructor(ctx: Context) { super(ctx, 'slots') }
+    inject(_key: string, install: () => () => void) { return this.ctx.effect(install) }
+    register(row: Registration) { slots.set(row.name, row); return () => { slots.delete(row.name) } }
+  }
+  const catalog = vi.fn(async () => ({ ok: true as const, value: { groups: [], failures: [],
+    default: { provider: 'p', model: 'm' }, routableProviders: [] } }))
+  const status = vi.fn<ClientRemote['githubReviewerCatalog']['status']>(async () => ({ ok: true, value: { state: 'unconfigured', repositories: 0 } }))
+  const repositories = vi.fn(async () => ({ ok: true as const, value: { repositories: [] } }))
+  const remoteDisposer = vi.fn()
+  class Remote extends Service {
+    constructor(ctx: Context) { super(ctx, 'remote') }
+    get models() { return { catalog } }
+    get githubReviewerCatalog() { return { status, repositories } }
+    async $mount() { return await this.ctx.effect(() => remoteDisposer) }
+  }
+  new Remote(root)
+  new Access(root)
+  new Slots(root)
+  root.provide('remote.githubReviewerCatalog', { status, repositories })
+  root.provide('remote.models', { catalog })
+  const form: ConfigForm<ReviewerSettings> = {
+    getSnapshot: () => ({ status: 'ready', value, base: value, user: {}, revision: 1, writable: true }),
+    subscribe: () => () => {}, mutate: vi.fn(async () => true), set: vi.fn(), unset: vi.fn(),
+  }
+  const getForm = vi.fn(() => form)
+  root.provide('configForms', { get: getForm, describe: () => ({ ensure: async () => {}, getSnapshot: () => ({ view: {} }) }) })
+  let locale = en.title.toString()
+  root.provide('locale', { register: () => () => {}, bind: () => () => locale })
+  return { root, slots, catalog, status, repositories, getForm, remoteDisposer, allow, zh: () => { locale = zh.title } }
+}
 
-    await apply(ctx as never)
-    await vi.waitFor(() => expect(models).toHaveBeenCalledTimes(1))
+describe('GitHub Reviewer Client registration', () => {
+  it('pairs the sidebar id with a session-independent main panel, staying lazy and disposing all effects', async () => {
+    const h = harness()
+    const openSession = vi.fn()
+    h.root.provide('uiWorkspace', { openSession })
+    const mounted = await h.root.plugin(plugin)
+    try {
+      await vi.waitFor(() => expect(h.slots.size).toBe(2))
+      const main = h.slots.get('main')!
+      const icon = h.slots.get('sidebar.panellist')!
+      expect([main.key, icon.id]).toEqual(['github-reviewer', 'github-reviewer'])
+      expect(icon.label?.()).toBe('GitHub Reviewer')
+      h.zh()
+      expect(icon.label?.()).toBe('GitHub 评审器')
+      main.inject!().openReviewSession('github:team:org:repo:pr:17')
+      expect(openSession).toHaveBeenCalledWith('github:team:org:repo:pr:17')
+      expect(h.status).not.toHaveBeenCalled()
+      expect(h.getForm).not.toHaveBeenCalled()
+      expect(h.catalog).not.toHaveBeenCalled()
+      const close = main.inject!().open()
+      await vi.waitFor(() => expect(h.status).toHaveBeenCalledTimes(1))
+      await vi.waitFor(() => expect(h.catalog).toHaveBeenCalledOnce())
+      expect(h.getForm).toHaveBeenCalledWith('github-reviewer')
+      expect(h.repositories).not.toHaveBeenCalled()
+      h.root.emit('connection/reset')
+      await vi.waitFor(() => expect(h.status).toHaveBeenCalledTimes(2))
+      close()
+    } finally { await mounted.dispose() }
+    expect(h.slots.size).toBe(0)
+    expect(h.remoteDisposer).toHaveBeenCalledOnce()
+  })
 
-    handlers.get('llm/adapters-updated')?.()
-    await vi.waitFor(() => expect(models).toHaveBeenCalledTimes(2))
-    handlers.get('settings/document-updated')?.('llm-pi-ai', 1)
-    await vi.waitFor(() => expect(models).toHaveBeenCalledTimes(3))
-    handlers.get('connection/reset')?.()
-    await vi.waitFor(() => expect(models).toHaveBeenCalledTimes(4))
-    expect(register).toHaveBeenCalledTimes(1)
+  it('withdraws all surfaces when read access is lost, then reinstalls without fetching catalogs', async () => {
+    const h = harness()
+    h.allow('settings/describe', false)
+    const mounted = await h.root.plugin(plugin)
+    try {
+      expect(h.slots.size).toBe(0)
+      h.allow('settings/describe', true)
+      await vi.waitFor(() => expect(h.slots.size).toBe(2))
+      h.allow('githubReviewerCatalog/status', false)
+      await vi.waitFor(() => expect(h.slots.size).toBe(0))
+      expect(h.status).not.toHaveBeenCalled()
+      expect(h.getForm).not.toHaveBeenCalled()
+      h.allow('githubReviewerCatalog/status', true)
+      await vi.waitFor(() => expect(h.slots.size).toBe(2))
+    } finally { await mounted.dispose() }
+  })
 
-    for (const dispose of effects.reverse()) await dispose()
-    expect(mountDispose).toHaveBeenCalledTimes(1)
-    expect(remoteDisposers[0]).toHaveBeenCalledTimes(1)
-    expect(remoteDisposers[1]).toHaveBeenCalledTimes(1)
-    expect(connectionDispose).toHaveBeenCalledTimes(1)
-    expect(document.head.querySelector('style[data-plugin="dsh-github-reviewer"]')).toBeNull()
+  it('keeps an unavailable Host singleton (including uiSettings: false) out of the settings and GitHub APIs', async () => {
+    const h = harness()
+    h.status.mockResolvedValue({ ok: false, error: new RemoteError('gateway/internal', 'Host service not available', {}) })
+    const mounted = await h.root.plugin(plugin)
+    try {
+      await vi.waitFor(() => expect(h.slots.has('main')).toBe(true))
+      const face = h.slots.get('main')!.inject!()
+      face.open()
+      await vi.waitFor(() => expect(face.hooks.githubReviewerCard.getSnapshot().checking).toBe(false))
+      face.ensureRepositoryCatalog()
+      face.retryModels()
+      expect(face.hooks.githubReviewerCard.getSnapshot().health).toBeNull()
+      expect(h.getForm).not.toHaveBeenCalled()
+      expect(h.catalog).not.toHaveBeenCalled()
+      expect(h.repositories).not.toHaveBeenCalled()
+    } finally { await mounted.dispose() }
   })
 })
