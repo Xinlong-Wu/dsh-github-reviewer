@@ -7,12 +7,14 @@
 每个账户运行自己的轮询循环（先立即跑一次，之后每 `pollIntervalMs` 一次）。各轮询不会重叠。对每个 PR，轮询器决定：
 
 - 新 PR 或 `head.sha` 变化 → 执行评审。
-- 已评审或 `missing_instructions` 且 SHA 未变化 → 轮询评论中的 `/review` 与 `/bot` 命令。
+- 已评审且 SHA 未变化 → 轮询评论中的 `/review` 与 `/bot` 命令；历史 `missing_instructions` 会先迁移为自动评审。
 - 处于 `reviewing` 状态 → 上次评审被中断（进程崩溃/被杀）：重新触发评审，agent 从持久化的同一 PR 会话恢复，继续完成剩余部分；失败尝试带退避，不会空转。
 
-游标状态存放在 harness 的存储域中（`dsh_github_reviewer` 域、`accounts` 表、每账户一条记录），由部署路由到的后端持久化——挂 `dsh-storage-json` 时是 JSON 文件，挂 `dsh-storage-sqlite` 时就是真正的 SQLite 数据库。每个 PR 的 `status` 取值：`reviewed`（已提交 COMMENT 评审）、`missing_instructions`（无可信指令，head 变化才重试）、`reviewing`（评审进行中/被中断，下次轮询续跑）。
+游标状态存放在 harness 的存储域中（`dsh_github_reviewer` 域、`accounts` 表、每账户一条记录），由部署路由到的后端持久化——挂 `dsh-storage-json` 时是 JSON 文件，挂 `dsh-storage-sqlite` 时就是真正的 SQLite 数据库。每个 PR 的 `status` 取值：`reviewed`（已提交 COMMENT 评审）、`missing_instructions`（历史兼容状态，下次轮询会迁移）、`reviewing`（评审进行中/被中断，下次轮询续跑）。
 
 ## 每 PR 的 Agent 与会话
+
+Agent 可把当前 SHA 标记为跳过，或暂停该 PR 的自动评审；有权限的 `/review` 会清除暂停并强制检查最新提交，`/bot` 不会解除暂停。写入前会读取评论、历史 Review 和代码讨论线程；已解决/过时线程不会直接当作新问题，有新证据时优先回复原讨论。
 
 首次接触某个 PR 时，runner 向 agent 注册表请求一个 Agent，其会话 id 由账户与 PR 派生（`github:<account>:<owner>:<repo>:pr:<number>`）：
 
@@ -25,7 +27,7 @@ agent setup 在未发布的 agent 上下文上注册「评审世界」：一个 
 
 ## 评审流程
 
-1. 从基础仓库（base 分支，再 base SHA）或配置的默认值读取可信指令。
+1. 从基础仓库（base 分支，再 base SHA）读取可信指令；文件缺失时使用配置的默认值，留空则使用内置评审指令。
 2. 用全新的安装令牌与注入的 `GITHUB_HOST` 启动每回合 GitHub MCP server。工具 schema 每进程发现一次并缓存（不依赖 PR 或令牌），一堆新 PR 出现时不会重复连接。
 3. 装配回合槽（turn slot = 每回合的可变上下文：当前 PR、流程、指令、活动 MCP host、守卫状态），用评审用户提示通过 `agent.followup` 唤醒 PR agent。用户提示携带结构化 PR 元数据（仓库/编号/标题/URL/base/head）与 diff 规模（`size: N files (+X/-Y)`，来自列表响应，模型据此选择 `get_diff` 还是分页 `get_files`）；正文截断至 8k 字符并标注 `[truncated, use pull_request_read method=get]`——需要全文时模型自己再读。
 4. 等待 `agent.whenIdle()`：主循环驱动模型步骤与工具调用；守卫工具在每次调用上执行评审规则。
