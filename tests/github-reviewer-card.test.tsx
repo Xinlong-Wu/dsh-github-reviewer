@@ -107,18 +107,19 @@ function render(snapshot: GithubReviewerCardState) {
 }
 
 describe('GithubReviewerPanel', () => {
-  function panel(rows: Array<{ id: string; title?: string; origin?: 'side'; running?: boolean; updatedAt: number }>, archived: string[] = []) {
+  function panel(rows: Array<{ id: string; title?: string; origin?: 'side'; running?: boolean; updatedAt: number }>, archived: string[] = [], outcomeItems: unknown[] = []) {
     const face = props(state())
     const list = { ids: rows.map(row => row.id), byId: Object.fromEntries(rows.map(row => [row.id, row])), phase: 'ready' }
     const openReviewSession = vi.fn()
+    const outcomes = vi.fn(async () => ({ items: outcomeItems }))
     const injected = {
-      ...face, openReviewSession,
+      ...face, openReviewSession, outcomes,
       useSessions: (select: (value: typeof list) => unknown) => select(list),
       useWorkspaces: (select: (value: { phase: string; archivedSessionIds: string[] }) => unknown) => select({ phase: 'ready', archivedSessionIds: archived }),
     } as unknown as GithubReviewerPanelProps
     const redraw = () => act(() => { root.render(<GithubReviewerPanel {...injected} />) })
     redraw()
-    return { face, openReviewSession, list, redraw }
+    return { face, openReviewSession, outcomes, list, redraw }
   }
 
   it('shows only catalogued PR sessions across accounts, newest first, and opens the original session', () => {
@@ -164,6 +165,12 @@ describe('GithubReviewerPanel', () => {
     act(() => { tabs[1].click() })
     expect(container.querySelector('textarea')).toBe(editor)
     expect(face.open).toHaveBeenCalledOnce()
+  })
+
+  it('renders persisted review outcome and reason without blocking session navigation', async () => {
+    panel([{ id: 'github:team:org:repo:pr:42', updatedAt: 1 }], [], [{ sessionId: 'github:team:org:repo:pr:42', state: 'paused', reason: 'generated files' }])
+    await vi.waitFor(() => expect(container.textContent).toContain(en.paused))
+    expect(container.textContent).toContain('generated files')
   })
 })
 

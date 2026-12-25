@@ -272,20 +272,16 @@ export class AccountPoller {
   private async executeReview(state: CursorState, pr: PullRequest, signal: AbortSignal, manual: boolean): Promise<void> {
     const instructions = await this.reviewInstructions(pr, signal)
     if (instructions === undefined || signal.aborted) return
-    const discussionClient = typeof (this.deps.client as GitHubClient & { discussion?: unknown }).discussion === 'function'
-      ? this.deps.client.discussion(pr, signal) : undefined
-    let discussion = { comments: [], reviews: [], threads: [] } as import('./github/discussion.ts').DiscussionSnapshot
-    if (discussionClient) {
-      try { discussion = await discussionClient.snapshot() } catch (error) {
-        this.logger.warn(`github discussion read failed repo=${fullName(pr.base.repo)} number=${pr.number}: ${String(error)}`)
-        return
-      }
+    const discussionClient = this.deps.client.discussion(pr, signal)
+    let discussion: import('./github/discussion.ts').DiscussionSnapshot
+    try { discussion = await discussionClient.snapshot() } catch (error) {
+      this.logger.warn(`github discussion read failed repo=${fullName(pr.base.repo)} number=${pr.number}: ${String(error)}`)
+      return
     }
     const context: ReviewContext = {
       manual, discussion, resultLimit: this.deps.account.review.toolResultLimit,
-      assertHead: abort => typeof this.deps.client.assertReviewHead === 'function' ? this.deps.client.assertReviewHead(pr, abort) : Promise.resolve(),
+      assertHead: abort => this.deps.client.assertReviewHead(pr, abort),
       reply: async (threadId, body, abort) => {
-        if (!discussionClient) throw new Error('discussion reply is unavailable')
         const thread = await discussionClient.readThread(threadId)
         if (thread.isResolved || thread.isOutdated) throw new Error('thread is resolved or outdated')
         await this.deps.client.createReviewCommentReply(pr.base.repo, pr.number, thread.rootCommentId, body, abort)

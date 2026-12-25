@@ -124,6 +124,16 @@ describe('local review decisions', () => {
     await execute(h.definitions, 'skip_review', { scope: 'current', reason: 'no new findings' }, h.exec)
     expect(h.state.skipped).toEqual({ scope: 'current', reason: 'no new findings' })
   })
+
+  it('rejects PR pause from a manual review and rejects skip after a write attempt', async () => {
+    const review: ReviewContext = { manual: true, discussion: { comments: [], reviews: [], threads: [] }, resultLimit: 60000, assertHead: async () => {}, reply: async () => {} }
+    const h = setup([tool('pull_request_read')], undefined, { review })
+    h.state.codeRead = true
+    for (const method of ['get_comments', 'get_reviews', 'get_review_comments'] as const) h.state.history.set(method, { pages: [''], read: new Set([1]) })
+    await expect(execute(h.definitions, 'skip_review', { scope: 'pr', reason: 'stop' }, h.exec)).rejects.toThrow('manual')
+    h.state.writeAttempted = true
+    await expect(execute(h.definitions, 'skip_review', { scope: 'current', reason: 'stop' }, h.exec)).rejects.toThrow('write')
+  })
 })
 
 describe('pull_request_read guard', () => {
