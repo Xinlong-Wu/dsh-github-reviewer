@@ -6,7 +6,8 @@ import type { PullRequest } from '../src/github/model.ts'
 import { AccountPoller, recordingLogger } from '../src/poller.ts'
 import type { ReviewDriver } from '../src/poller.ts'
 import type { CursorStore } from '../src/cursor-store.ts'
-import { emptyCursorState } from '../src/github/cursor.ts'
+import { CURSOR_STATUS_MISSING_INSTRUCTIONS, emptyCursorState } from '../src/github/cursor.ts'
+import { DEFAULT_REVIEW_INSTRUCTIONS } from '../src/default-instructions.ts'
 
 const pr: PullRequest = {
   number: 42,
@@ -31,6 +32,7 @@ const account: ResolvedAccountConfig = {
   pollIntervalMs: 120_000,
   repositories: ['owner/repo'],
   workspaceDir: '/tmp/ghr-workspace',
+  showInWorkspace: false,
   workspaceTitle: 'GithubReviewer',
   review: {
     maxToolCalls: 30,
@@ -234,7 +236,7 @@ describe('AccountPoller review flow', () => {
     expect(lines.filter(line => line.includes('skipping draft github pr'))).toHaveLength(1)
   })
 
-  it('marks missing instructions and retries only after the head SHA changes', async () => {
+  it('uses built-in instructions when the repository and config provide none', async () => {
     const c = fakeClient()
     c.prs = [pr]
     const { driver, reviewCalls } = fakeDriver()
@@ -243,15 +245,33 @@ describe('AccountPoller review flow', () => {
 
     await poller.pollOnce(signal)
     const state = await store.load()
-    expect(state.prs['owner/repo#42'].status).toBe('missing_instructions')
-    expect(reviewCalls).toHaveLength(0)
+    expect(state.prs['owner/repo#42'].status).toBe('reviewed')
+    expect(reviewCalls).toHaveLength(1)
+    expect(reviewCalls[0].instructions.text).toBe(DEFAULT_REVIEW_INSTRUCTIONS)
+    expect(reviewCalls[0].instructions.source).toBe('built-in:default-review-instructions')
+    await poller.pollOnce(signal)
+    expect(reviewCalls).toHaveLength(1)
+    await poller.dispose()
+  })
+
+  it('migrates a historical missing-instructions cursor entry', async () => {
+    const c = fakeClient()
+    c.prs = [pr]
+    const { driver, reviewCalls } = fakeDriver()
+    const lines: string[] = []
+    const poller = buildPoller(c, driver, lines)
 
     await poller.pollOnce(signal)
-    expect(reviewCalls).toHaveLength(0)
+    const state = await store.load()
+    state.prs['owner/repo#42'] = {
+      ...state.prs['owner/repo#42'],
+      status: CURSOR_STATUS_MISSING_INSTRUCTIONS,
+    }
+    await store.save(state)
 
-    c.prs = [{ ...pr, head: { ...pr.head, sha: 'head-sha-2' } }]
     await poller.pollOnce(signal)
-    expect(reviewCalls).toHaveLength(0)
+    expect(reviewCalls).toHaveLength(2)
+    expect((await store.load()).prs['owner/repo#42'].status).toBe('reviewed')
     await poller.dispose()
   })
 
@@ -267,7 +287,7 @@ describe('AccountPoller review flow', () => {
 
     expect(reviewCalls).toHaveLength(1)
     expect(reviewCalls[0].instructions.text).toBe('review carefully')
-    expect(lines.some(line => line.includes('falling back to config default_instructions'))).toBe(true)
+    expect(reviewCalls[0].instructions.source).toMatch(/^config:github-reviewer\..+\.review\.defaultInstructions$/)
   })
 
   it('records a failure (with backoff state) when the review did not submit a COMMENT review', async () => {

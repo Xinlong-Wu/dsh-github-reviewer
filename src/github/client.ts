@@ -8,6 +8,7 @@ import type { TokenSource } from './auth.ts'
 import type { IssueComment, PullRequest, Repository, ReviewComment, ReviewInstructions } from './model.ts'
 import { fullName, repository, shortSHA, truncateForError } from './model.ts'
 import { REVIEW_INSTRUCTIONS_PATH } from './prompts.ts'
+import { DiscussionReader, graphEndpoint } from './discussion.ts'
 import type { AccessibleRepository } from '../repository-catalog-contract.ts'
 
 /** Returned when the GitHub API answers 404. */
@@ -214,7 +215,7 @@ export class GitHubClient {
     signal?: AbortSignal,
   ): Promise<T> {
     const token = await this.tokenSource.token(signal)
-    const url = new URL(this.baseURL + apiPath)
+    const url = apiPath === '/graphql' ? graphEndpoint(this.baseURL) : new URL(this.baseURL + apiPath)
     for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value)
     const headers: Record<string, string> = {
       Accept: 'application/vnd.github+json',
@@ -226,7 +227,7 @@ export class GitHubClient {
       headers['Content-Type'] = 'application/json'
       bodyText = JSON.stringify(body)
     }
-    const response = await this.fetchImpl(url, { method, headers, body: bodyText, signal })
+    const response = await this.fetchImpl(url, { method, headers, body: bodyText, signal, redirect: 'error' })
     const text = (await response.text()).slice(0, 8 << 20)
     if (response.status === 404) throw new NotFoundError(apiPath, truncateForError(text))
     if (response.status === 429 || (response.status === 403 && response.headers.get('x-ratelimit-remaining') === '0')) {
@@ -448,6 +449,24 @@ export class GitHubClient {
       if (raws.length < 100) return out
     }
     throw new Error(`github api GET ${apiPath}: exceeded ${MAX_LIST_PAGES} pages`)
+  }
+
+  discussion(pr: PullRequest, signal: AbortSignal): DiscussionReader {
+    const repo = pr.base.repo
+    const base = `/repos/${pathPart(repo.owner)}/${pathPart(repo.name)}`
+    return new DiscussionReader(pr, (resource, page) => this.doJSON('GET',
+      `${base}/${resource === 'comments' ? 'issues' : 'pulls'}/${pr.number}/${resource}`,
+      { per_page: '100', page: String(page) }, undefined, signal),
+    (query, variables) => this.doJSON('POST', '/graphql', {}, { query, variables }, signal))
+  }
+
+  async assertReviewHead(pr: PullRequest, signal: AbortSignal): Promise<void> {
+    const repo = pr.base.repo
+    const data = await this.doJSON<RawPullRequest & { state: string }>('GET',
+      `/repos/${pathPart(repo.owner)}/${pathPart(repo.name)}/pulls/${pr.number}`, {}, undefined, signal)
+    if (data.number !== pr.number || data.state !== 'open' || data.draft !== false || data.head?.sha !== pr.head.sha) {
+      throw new Error('Pull request changed during review')
+    }
   }
 
   /**

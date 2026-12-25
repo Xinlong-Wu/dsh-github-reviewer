@@ -4,6 +4,8 @@ import { buildGuardedToolDefinitions, ReviewGuardState } from '../src/github/gua
 import type { GuardLogger, TurnSlot } from '../src/github/guard.ts'
 import type { McpCallOutcome, McpHost, RawMcpTool } from '../src/github/mcp-host.ts'
 import type { PullRequest } from '../src/github/model.ts'
+import type { DiscussionSnapshot } from '../src/github/discussion.ts'
+import type { ReviewContext } from '../src/github/guard.ts'
 
 const pr: PullRequest = {
   number: 42,
@@ -33,7 +35,7 @@ interface RecordedCall {
 function setup(
   tools: RawMcpTool[],
   hostResult: McpCallOutcome = { content: 'ok', isError: false },
-  options: { changedFiles?: string[]; flow?: 'review' | 'chat' } = {},
+  options: { changedFiles?: string[]; flow?: 'review' | 'chat'; review?: ReviewContext } = {},
 ) {
   const state = new ReviewGuardState()
   const calls: RecordedCall[] = []
@@ -51,7 +53,7 @@ function setup(
     },
     close: async () => {},
   }
-  const slot: TurnSlot = { current: { pr, flow: options.flow ?? 'review', state, host } }
+  const slot: TurnSlot = { current: { pr, flow: options.flow ?? 'review', state, host, ...(options.review === undefined ? {} : { review: options.review }) } }
   const definitions = buildGuardedToolDefinitions(tools, pr, slot, limits, silent)
   const byName = new Map(definitions.map(definition => [definition.name, definition]))
   const exec = { signal: new AbortController().signal } as unknown as ToolRunContext
@@ -94,6 +96,36 @@ describe('buildGuardedToolDefinitions filtering', () => {
   })
 })
 
+describe('local review decisions', () => {
+  it('adds skip and thread reply tools only with review context and prevents repeated replies', async () => {
+    const replied: string[] = []
+    const discussion: DiscussionSnapshot = { comments: [], reviews: [], threads: [{
+      id: 'PRRT_1', rootCommentId: 9, path: 'a.ts', line: 4, isResolved: false, isOutdated: false,
+      comments: [{ id: 9, author: 'alice', body: 'old' }],
+    }] }
+    const review: ReviewContext = { manual: false, discussion, resultLimit: 60000, assertHead: async () => {}, reply: async (id) => { replied.push(id) } }
+    const h = setup([tool('pull_request_read')], { content: 'ok', isError: false }, { review })
+    expect(h.definitions.map(definition => definition.name)).toContain('skip_review')
+    expect(h.definitions.map(definition => definition.name)).toContain('reply_review_thread')
+    h.state.codeRead = true
+    h.state.history.set('get_comments', { pages: [''], read: new Set([1]) })
+    h.state.history.set('get_reviews', { pages: [''], read: new Set([1]) })
+    h.state.history.set('get_review_comments', { pages: [''], read: new Set([1]) })
+    await execute(h.definitions, 'reply_review_thread', { threadId: 'PRRT_1', body: 'new evidence' }, h.exec)
+    expect(replied).toEqual(['PRRT_1'])
+    await expect(execute(h.definitions, 'reply_review_thread', { threadId: 'PRRT_1', body: 'duplicate' }, h.exec)).rejects.toThrow('already answered')
+  })
+
+  it('allows a current skip only after inspection and records the reason', async () => {
+    const review: ReviewContext = { manual: false, discussion: { comments: [], reviews: [], threads: [] }, resultLimit: 60000, assertHead: async () => {}, reply: async () => {} }
+    const h = setup([tool('pull_request_read')], undefined, { review })
+    h.state.codeRead = true
+    for (const method of ['get_comments', 'get_reviews', 'get_review_comments'] as const) h.state.history.set(method, { pages: [''], read: new Set([1]) })
+    await execute(h.definitions, 'skip_review', { scope: 'current', reason: 'no new findings' }, h.exec)
+    expect(h.state.skipped).toEqual({ scope: 'current', reason: 'no new findings' })
+  })
+})
+
 describe('pull_request_read guard', () => {
   it('allows get/get_diff/get_files/get_status/get_check_runs on the current PR', async () => {
     const { definitions, calls, exec } = setup([tool('pull_request_read')])
@@ -109,6 +141,11 @@ describe('pull_request_read guard', () => {
     await expect(execute(definitions, 'mcp_github_pull_request_read', { owner: 'owner', repo: 'repo', pullNumber: 42, method: 'get_comments' }, exec))
       .rejects.toThrow('not allowed')
     expect(calls).toHaveLength(0)
+  })
+
+  it('does not add local review controls without a discussion context', () => {
+    const { definitions } = setup([tool('pull_request_read')])
+    expect(definitions.map(definition => definition.name)).not.toContain('skip_review')
   })
 
   it('rejects calls targeting another PR', async () => {
@@ -411,7 +448,7 @@ describe('schema restriction', () => {
     const { definitions } = setup([tool('pull_request_read', schema)])
     const parameters = definitions[0].parameters as Record<string, unknown>
     const method = (parameters.properties as Record<string, Record<string, unknown>>).method
-    expect(method.enum).toEqual(['get', 'get_diff', 'get_files', 'get_status', 'get_check_runs'])
+    expect(method.enum).toEqual(['get', 'get_diff', 'get_files', 'get_status', 'get_check_runs', 'get_comments', 'get_reviews', 'get_review_comments'])
   })
 
   it('appends the guard description to get_file_contents', () => {

@@ -11,7 +11,7 @@ import { fullName } from './model.ts'
 
 /** A PR that received a successful COMMENT review submission. */
 export const CURSOR_STATUS_REVIEWED = 'reviewed'
-/** A PR whose review instructions were missing: retry only when the head SHA changes. */
+/** Legacy status for a PR whose review instructions were missing. */
 export const CURSOR_STATUS_MISSING_INSTRUCTIONS = 'missing_instructions'
 /**
  * A PR whose review was started but not finished: the poller records this
@@ -21,12 +21,14 @@ export const CURSOR_STATUS_MISSING_INSTRUCTIONS = 'missing_instructions'
  * the PR's persisted session and continues the remaining work.
  */
 export const CURSOR_STATUS_REVIEWING = 'reviewing'
+export const CURSOR_STATUS_SKIPPED = 'skipped'
 
 /** Valid `status` values on a {@link CursorEntry}. */
 export type CursorStatus =
   | typeof CURSOR_STATUS_REVIEWED
   | typeof CURSOR_STATUS_MISSING_INSTRUCTIONS
   | typeof CURSOR_STATUS_REVIEWING
+  | typeof CURSOR_STATUS_SKIPPED
 
 /** Upper bound for the review-failure backoff delay. */
 export const MAX_REVIEW_FAILURE_BACKOFF_MS = 30 * 60_000
@@ -53,6 +55,8 @@ export interface CursorEntry {
    * so time-only dedupe would drop or replay comments; this set dedupes across ticks.
    */
   processedCommentIds?: string[]
+  skipScope?: 'current' | 'pr'
+  skipReason?: string
 }
 
 /** Cap for {@link CursorEntry.processedCommentIds}. */
@@ -74,18 +78,37 @@ export function cursorKey(pr: Pick<PullRequest, 'number' | 'base'>): string {
 }
 
 /**
- * Whether this PR needs a review pass: a new key, a changed head SHA, or a
- * previous pass that did not reach a terminal status.
+ * Whether this PR needs a review pass: a new key, a changed head SHA, a
+ * legacy missing-instructions entry, or a previous pass that did not reach a
+ * terminal status.
  * @param state - loaded cursor state.
  * @param pr - the pull request under consideration.
  */
 export function shouldProcessCursor(state: CursorState, pr: PullRequest): boolean {
   const entry = state.prs[cursorKey(pr)]
   if (entry === undefined) return true
+  if (entry.skipScope === 'pr') return false
+  if (entry.skipScope === 'current' && entry.headSHA.trim() === pr.head.sha.trim()) return false
   if (entry.headSHA.trim() !== pr.head.sha.trim()) return true
-  // `reviewing` (interrupted review) and status-less failure entries both
-  // still need processing; only terminal states are skipped.
-  return entry.status !== CURSOR_STATUS_REVIEWED && entry.status !== CURSOR_STATUS_MISSING_INSTRUCTIONS
+  // Includes interrupted reviews, failures and legacy missing-instructions entries.
+  return entry.status !== CURSOR_STATUS_REVIEWED
+}
+
+export function markSkipped(state: CursorState, pr: PullRequest, scope: 'current' | 'pr', reason: string, now: Date): void {
+  const key = cursorKey(pr)
+  const entry = state.prs[key]
+  state.prs[key] = {
+    ...entry, headSHA: pr.head.sha.trim(), status: CURSOR_STATUS_SKIPPED,
+    skipScope: scope, skipReason: reason, updatedAt: now.toISOString(), lastCommentCheck: now.toISOString(),
+  }
+}
+
+export function clearSkip(state: CursorState, pr: PullRequest): void {
+  const entry = state.prs[cursorKey(pr)]
+  if (entry === undefined) return
+  delete entry.skipScope
+  delete entry.skipReason
+  if (entry.status === CURSOR_STATUS_SKIPPED) delete entry.status
 }
 
 /**
@@ -103,6 +126,8 @@ export function markCursor(state: CursorState, pr: PullRequest, status: CursorSt
     status,
     updatedAt: nowStr,
     lastCommentCheck: nowStr,
+    skipScope: undefined,
+    skipReason: undefined,
   }
 }
 
