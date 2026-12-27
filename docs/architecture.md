@@ -33,6 +33,8 @@ agent setup 在未发布的 agent 上下文上注册「评审世界」：一个 
 4. 等待 `agent.whenIdle()`：主循环驱动模型步骤与工具调用；守卫工具在每次调用上执行评审规则。
 5. 将会话 flush 到持久化，仅当被守卫的 `submit_pending` 调用以 `event=COMMENT` 成功时才把该 PR 标记为 `reviewed`。
 
+从 WebUI 直接打开 PR 会话后发送的普通消息不是 `/bot` 命令：runner 会把它识别为本地只读追问，按需刷新 PR head、讨论线程和 MCP installation token。该回合复用同一个 Session，但不复用自动评审回合的写权限；`skip_review`、`reply_review_thread` 和所有 Review 写工具都会拒绝执行。
+
 ## 工具守卫
 
 四个工具（`mcp_github_pull_request_read`、`mcp_github_get_file_contents`、`mcp_github_pull_request_review_write`、`mcp_github_add_comment_to_pending_review`）只注册在 PR agent 的作用域上、绑定该 PR，且该作用域隐藏所有全局工具——其他 agent 永远看不到它们，评审 agent 也永远看不到全局工具：

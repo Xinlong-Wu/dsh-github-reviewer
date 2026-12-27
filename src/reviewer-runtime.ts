@@ -51,6 +51,7 @@ export class ReviewerRuntime {
       const runner = new AgentRunner({
         accountName: account.name,
         account,
+        client,
         agents: ctx.agents,
         sessions: ctx.sessions,
         agentDefaultModel: ctx.agentDefaultModel,

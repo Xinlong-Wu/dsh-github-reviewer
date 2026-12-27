@@ -8,7 +8,6 @@ import { SessionPersistenceRevision, type SessionPersistence } from '@deepseek-a
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { AgentRunner, sessionKey, type AgentRunnerDeps } from '../src/agent-runner.ts'
 import type { ResolvedAccountConfig } from '../src/config.ts'
-import { ReviewGuardState } from '../src/github/guard.ts'
 import { StdioMcpHost } from '../src/github/mcp-host.ts'
 import type { McpHost, McpServerConfig, RawMcpTool } from '../src/github/mcp-host.ts'
 import type { PullRequest } from '../src/github/model.ts'
@@ -119,6 +118,7 @@ function makeWorld(): World {
   const resumeOptions: unknown[] = []
   const fake = fakeHandle([])
   const fakeCtx = {
+    on: vi.fn(),
     systemPrompt: { section: (section: World['sections'][number]) => { sections.push(section) } },
     tools: {
       register: (definition: ToolDefinition) => { registeredTools.push(definition); return () => {} },
@@ -169,6 +169,7 @@ function makeRunner(world: World, sessionPersistence?: Pick<SessionPersistence, 
   const runner = new AgentRunner({
     accountName: 'reviewer',
     account: options.account ?? account,
+    client: { refreshPullRequest: vi.fn(), discussion: vi.fn() },
     agents: {
       create: world.create,
       resume: world.resume,
@@ -390,7 +391,7 @@ describe('AgentRunner setup world', () => {
     await runner.dispose()
   })
 
-  it('switches the system section between the review and chat flows', async () => {
+  it('does not expose a review prompt outside a claimed turn', async () => {
     const world = makeWorld()
     const { runner } = makeRunner(world)
     const signal = new AbortController().signal
@@ -403,20 +404,6 @@ describe('AgentRunner setup world', () => {
     expect(typeof text).toBe('function')
     const provider = text as () => string
 
-    runner.slot.current = {
-      pr,
-      flow: 'review',
-      state: new ReviewGuardState(),
-      instructions: { text: 'Check security first.', source: 'x' },
-      host: {} as McpHost,
-    }
-    expect(provider()).toContain('separate durable context message')
-    expect(provider()).not.toContain('Check security first.')
-
-    runner.slot.current = { ...runner.slot.current, flow: 'chat', instructions: undefined }
-    expect(provider()).toContain('responding to a comment on GitHub pull request')
-
-    runner.slot.current = undefined
     expect(provider()).toBe('')
     await runner.dispose()
   })

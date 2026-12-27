@@ -4,7 +4,7 @@ import { deriveGroups, visibleSessionIds } from '@deepseek-ai/dsh-client-ui-work
 import { parseReviewerSessionKey } from '../src/session-key.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { ToolCallId, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { ToolCallId, LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { AgentRunner } from '../src/agent-runner.ts'
@@ -82,26 +82,29 @@ function streamOf(chunks: StreamChunk[]): AsyncIterable<StreamChunk> {
 }
 
 /** The testkit mounts production services; only the model and GitHub transport are scripted. */
-async function composeSpine() {
+async function composeSpine(fetchImpl: typeof fetch = async () => { throw new Error('Unexpected GitHub request') }) {
   const ctx = new Context()
   try {
     await mountAgentLoopTestDependencies(ctx)
     await mountAgentLoopTestHarness(ctx)
     const call = vi.fn<McpHost['call']>().mockResolvedValue({ content: 'ok', isError: false })
+    const close = vi.fn(async () => {})
+    const tokenSource = { token: async () => 'tok' }
     const runner = new AgentRunner({
       accountName: account.name,
       account,
+      client: new GitHubClient(account.baseUrl, tokenSource, fetchImpl),
       agents: ctx.agents,
       sessions: ctx.sessions,
       agentDefaultModel: { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) },
-      tokenSource: { token: async () => 'tok' },
+      tokenSource,
       logger: silentLogger(),
-      hostFactory: async () => ({ listTools: async () => rawTools, call, close: async () => {} }),
+      hostFactory: async () => ({ listTools: async () => rawTools, call, close }),
     })
     const dispose = async () => {
       try { await runner.dispose() } finally { await ctx.fiber.dispose() }
     }
-    return { ctx, runner, call, dispose }
+    return { ctx, runner, call, close, dispose }
   } catch (error) {
     await ctx.fiber.dispose()
     throw error
@@ -128,6 +131,70 @@ class ScriptedAdapter extends LlmAdapter {
 }
 
 describe('AgentRunner against the real harness agent loop', () => {
+  it('refreshes discussion for each direct WebUI follow-up without granting review permissions', async () => {
+    let revision = 0
+    let snapshots = 0
+    const { ctx, runner, call, close, dispose } = await composeSpine(async input => {
+      const path = new URL(String(input)).pathname
+      if (path === '/repos/owner/repo/pulls/42') return Response.json({
+        ...pr, state: 'open', base: { ...pr.base, repo: { full_name: 'owner/repo' } },
+        head: { ...pr.head, repo: { full_name: 'forker/repo' }, sha: `new-${++revision}` },
+      })
+      if (path.endsWith('/comments') || path.endsWith('/reviews')) return Response.json([])
+      if (path !== '/graphql') throw new Error(`Unexpected request: ${path}`)
+      snapshots++
+      const pageInfo = { hasNextPage: false, endCursor: null }
+      return Response.json({ data: { repository: { pullRequest: {
+        number: 42, headRefOid: `new-${revision}`, state: 'OPEN', isDraft: false, repository: { nameWithOwner: 'owner/repo' },
+        reviewThreads: { pageInfo, nodes: [{ id: 'T', path: 'x.ts', line: 1, isResolved: false, isOutdated: false,
+          comments: { pageInfo, nodes: [{ fullDatabaseId: 1, author: null, body: `thread-${revision}`, replyTo: null }] } }] },
+      } } } })
+    })
+    try {
+      const seen: GenerateOptions[] = []
+      const tool = (id: string, name: string, args: object) => () => [
+        ...toolCallChunks(0, id, name, JSON.stringify(args)), ...finish('tool-calls'),
+      ]
+      const target = { owner: 'owner', repo: 'repo', pullNumber: 42 }
+      const read = (id: string, pullNumber = 42) => tool(id, 'mcp_github_pull_request_read', {
+        ...target, pullNumber, method: 'get_review_comments', after: '', page: 1, perPage: 100,
+      })
+      const stop = () => [...textChunks(0, 'Done.'), ...finish('stop')]
+      ctx.llm.registerAdapter(['deepseek'], new ScriptedAdapter([
+        stop, read('first'), read('again'), read('wrong', 43),
+        tool('write', 'mcp_github_pull_request_review_write', { ...target, method: 'create' }),
+        tool('skip', 'skip_review', { scope: 'pr', reason: 'stop' }),
+        tool('reply', 'reply_review_thread', { threadId: 'T', body: 'blocked' }), stop,
+        read('later'), tool('file', 'mcp_github_get_file_contents', { owner: 'forker', repo: 'repo', path: 'x.ts' }), stop,
+      ], options => seen.push(options)))
+      await runner.driveReview(pr, { text: 'Review.', source: 'test' }, new AbortController().signal)
+      const [session] = ctx.sessions.list()
+      const agent = ctx.agents.get(session.id)!
+      const follow = async () => {
+        const start = session.seq
+        agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Read the threads' }] }))
+        await agent.whenIdle()
+        return (await session.readEvents(start)).flatMap(e => e.type === 'tool/result' ? [e.data.message] : [])
+      }
+      const before = close.mock.calls.length
+      const first = await follow()
+      expect(first.map(m => !!m.isError)).toEqual([false, false, true, true, true, true])
+      expect(first[0].content[0]).toMatchObject({ text: expect.stringContaining('thread-1') })
+      expect(seen[1].messages.filter(m => m.role === 'system').at(-1)?.content).toContainEqual({
+        type: 'text', text: expect.stringContaining('read-only follow-up'),
+      })
+      expect(call).not.toHaveBeenCalled()
+      expect(close).toHaveBeenCalledTimes(before)
+      const second = await follow()
+      expect(second[0].content[0]).toMatchObject({ text: expect.stringContaining('thread-2') })
+      expect(second[1].content[0]).toMatchObject({ text: 'ok' })
+      expect(snapshots).toBe(2)
+      expect(revision).toBe(2)
+      expect(call).toHaveBeenCalledExactlyOnceWith('get_file_contents', expect.objectContaining({ sha: 'new-2' }), expect.any(AbortSignal))
+      expect(close).toHaveBeenCalledTimes(before + 1)
+    } finally { await dispose() }
+  })
+
   it('records one native instruction injection per review, refreshes its source and never injects into /bot', async () => {
     const { ctx, runner, dispose } = await composeSpine()
     const signal = new AbortController().signal

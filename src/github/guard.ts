@@ -42,7 +42,7 @@ export interface SkipDecision { scope: 'current' | 'pr'; reason: string }
 /** Log-line cap for error summaries. */
 const REVIEW_LOG_TEXT_LIMIT = 500
 
-/** Write tools unavailable while the turn is a `/bot` chat flow. */
+/** Only plugin-driven reviews can reach these writes. */
 const CHAT_FORBIDDEN_WRITE_TOOLS = new Set(['pull_request_review_write', 'add_comment_to_pending_review'])
 
 /** The keys a `submit_pending` call may carry after normalization. */
@@ -92,11 +92,15 @@ export class ReviewGuardState {
 export interface TurnSlot {
   current?: {
     pr: PullRequest
-    flow: 'review' | 'chat'
+    flow: 'review' | 'chat' | 'local'
     state: ReviewGuardState
     review?: ReviewContext
     signal?: AbortSignal
     instructions?: ReviewInstructions
+    localReads?: {
+      refresh(signal: AbortSignal): Promise<PullRequest>
+      history(signal: AbortSignal): Promise<Pick<ReviewContext, 'discussion' | 'resultLimit'>>
+    }
     host: McpHost
   }
 }
@@ -494,10 +498,12 @@ function renderGuardedValue(_args: unknown, value: unknown): Array<{ type: 'text
   return [{ type: 'text', text }]
 }
 
-function readHistory(turn: NonNullable<TurnSlot['current']>, method: HistoryMethod, page: unknown): GuardedToolValue {
-  if (!turn.review || turn.flow !== 'review') throw new Error('History not allowed outside a review')
+async function readHistory(turn: NonNullable<TurnSlot['current']>, method: HistoryMethod, page: unknown, signal: AbortSignal): Promise<GuardedToolValue> {
+  const context = turn.flow === 'local' ? await turn.localReads?.history(signal) : turn.flow === 'review' ? turn.review : undefined
+  if (!context) throw new Error('History not allowed outside a review')
+  signal.throwIfAborted()
   const entry = turn.state.history.get(method) ?? {
-    pages: discussionPages(turn.review.discussion, method, turn.review.resultLimit), read: new Set<number>(),
+    pages: discussionPages(context.discussion, method, context.resultLimit), read: new Set<number>(),
   }
   const n = page === undefined ? 1 : page
   if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > entry.pages.length) throw new Error('Invalid history page')
@@ -618,20 +624,29 @@ function buildGuardedTool(
       if (turn === undefined) throw new Error('github reviewer turn is not active')
       if (turn.pr.number !== pr.number || !sameRepo(turn.pr.base.repo, pr.base.repo)) throw new Error('Wrong PR session')
       if (turn.state.skipped) throw new Error('Review already skipped')
-      if (turn.flow === 'chat' && CHAT_FORBIDDEN_WRITE_TOOLS.has(remote)) {
-        throw new Error('github review write tools are not available during /bot chat turns')
+      if (turn.flow !== 'review' && CHAT_FORBIDDEN_WRITE_TOOLS.has(remote)) {
+        throw new Error(turn.flow === 'local' ? 'WebUI follow-ups are read-only' : 'github review write tools are not available during /bot chat turns')
       }
-      const parsed = (typeof args === 'object' && args !== null ? args : {}) as Record<string, unknown>
+      // DSH freezes tool input. Normalize defaults (notably the current head SHA) on a copy.
+      const parsed: Record<string, unknown> = typeof args === 'object' && args !== null && !Array.isArray(args)
+        ? { ...(args as Record<string, unknown>) }
+        : {}
+      const callSignal = AbortSignal.any([exec.signal, turn.signal ?? exec.signal, AbortSignal.timeout(limits.toolTimeoutMs)])
+      if (turn.localReads) {
+        if (remote === 'pull_request_read') validatePullRequestReadArgs(parsed, turn.pr)
+        turn.pr = await turn.localReads.refresh(callSignal)
+        callSignal.throwIfAborted()
+        if (slot.current !== turn) throw new Error('Read-only turn ended')
+      }
       const sanitized = validateAndMutate(remote, parsed, turn.pr, logger)
       if (remote === 'get_file_contents') await assertFileReadScope(sanitized, turn, logger)
       if (turn.state.toolCallsExecuted >= limits.maxToolCalls) {
         throw new Error(`github review hit the max_tool_calls limit (${limits.maxToolCalls})`)
       }
       turn.state.toolCallsExecuted++
-      const callSignal = AbortSignal.any([exec.signal, turn.signal ?? exec.signal, AbortSignal.timeout(limits.toolTimeoutMs)])
       const method = stringArg(sanitized, 'method').value
       const history = historyMethods.find(key => key === method)
-      if (remote === 'pull_request_read' && history) return readHistory(turn, history, sanitized.page)
+      if (remote === 'pull_request_read' && history) return readHistory(turn, history, sanitized.page, callSignal)
       const write = CHAT_FORBIDDEN_WRITE_TOOLS.has(remote)
       const run = async (): Promise<GuardedToolValue> => {
         callSignal.throwIfAborted()

@@ -6,7 +6,7 @@
 
 import type { TokenSource } from './auth.ts'
 import type { IssueComment, PullRequest, Repository, ReviewComment, ReviewInstructions } from './model.ts'
-import { fullName, repository, shortSHA, truncateForError } from './model.ts'
+import { fullName, repository, sameRepo, shortSHA, truncateForError } from './model.ts'
 import { REVIEW_INSTRUCTIONS_PATH } from './prompts.ts'
 import { DiscussionReader, graphEndpoint } from './discussion.ts'
 import type { AccessibleRepository } from '../repository-catalog-contract.ts'
@@ -458,6 +458,17 @@ export class GitHubClient {
       `${base}/${resource === 'comments' ? 'issues' : 'pulls'}/${pr.number}/${resource}`,
       { per_page: '100', page: String(page) }, undefined, signal),
     (query, variables) => this.doJSON('POST', '/graphql', {}, { query, variables }, signal))
+  }
+
+  /** A WebUI follow-up may be hours after the last review. Never reuse stale refs. */
+  async refreshPullRequest(pr: PullRequest, signal: AbortSignal): Promise<PullRequest> {
+    const repo = pr.base.repo
+    const data = await this.doJSON<RawPullRequest & { state: string }>('GET',
+      `/repos/${pathPart(repo.owner)}/${pathPart(repo.name)}/pulls/${pr.number}`, {}, undefined, signal)
+    const fresh = parseRawPullRequest(data)
+    if (fresh.number !== pr.number || !sameRepo(fresh.base.repo, repo) || data.state !== 'open' || data.draft !== false
+      || !fresh.head.sha || !fresh.base.sha) throw new Error('PR identity changed or no longer reviewable')
+    return fresh
   }
 
   async assertReviewHead(pr: PullRequest, signal: AbortSignal): Promise<void> {
