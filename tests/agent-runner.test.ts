@@ -119,6 +119,7 @@ function makeWorld(): World {
   const resumeOptions: unknown[] = []
   const fake = fakeHandle([])
   const fakeCtx = {
+    on: vi.fn(),
     systemPrompt: { section: (section: World['sections'][number]) => { sections.push(section) } },
     tools: {
       register: (definition: ToolDefinition) => { registeredTools.push(definition); return () => {} },

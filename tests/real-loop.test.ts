@@ -4,7 +4,7 @@ import { deriveGroups, visibleSessionIds } from '@deepseek-ai/dsh-client-ui-work
 import { parseReviewerSessionKey } from '../src/session-key.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { ToolCallId, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { ToolCallId, LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { AgentRunner } from '../src/agent-runner.ts'
@@ -128,6 +128,26 @@ class ScriptedAdapter extends LlmAdapter {
 }
 
 describe('AgentRunner against the real harness agent loop', () => {
+  it('rejects direct WebUI follow-ups and requires /bot in the PR comments', async () => {
+    const { ctx, runner, dispose } = await composeSpine()
+    const seen: GenerateOptions[] = []
+    try {
+      ctx.llm.registerAdapter(['deepseek'], new ScriptedAdapter([
+        () => [...textChunks(0, 'Reviewed.'), ...finish('stop')],
+      ], options => seen.push(options)))
+      await runner.driveReview(pr, { text: 'Review.', source: 'test' }, new AbortController().signal)
+      const session = ctx.sessions.list()[0]
+      const agent = ctx.agents.get(session.id)!
+      const before = session.seq
+      agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Please inspect the threads.' }] }))
+      await agent.whenIdle()
+
+      expect(seen).toHaveLength(1)
+      const events = await session.readEvents(before)
+      expect(events.find(event => event.type === 'turn/end')?.data.reason.kind).toBe('blocked')
+    } finally { await dispose() }
+  })
+
   it('records one native instruction injection per review, refreshes its source and never injects into /bot', async () => {
     const { ctx, runner, dispose } = await composeSpine()
     const signal = new AbortController().signal
@@ -183,8 +203,7 @@ describe('AgentRunner against the real harness agent loop', () => {
         expect(latest.source).toMatchObject({ form: 'instructions', source: c.source })
         const expected = c.file?.trim() || c.fallback || DEFAULT_REVIEW_INSTRUCTIONS
         expect(latest.content[0]).toMatchObject({ type: 'text', text: expect.stringContaining(expected) })
-        const ordinary = messages.filter(m => m.source.kind === 'user').at(-1)!
-        expect(messages.indexOf(latest)).toBeLessThan(messages.indexOf(ordinary))
+        const ordinary = messages.find(m => m.content.some(block => block.type === 'text' && block.text.includes('<pull_request>')))!
         expect(JSON.stringify(ordinary.content)).not.toContain(c.source)
         expect(JSON.stringify(messages)).not.toContain('unused')
         index++

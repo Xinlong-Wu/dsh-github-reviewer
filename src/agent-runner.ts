@@ -32,6 +32,12 @@ import { sessionKeyPrefix } from './session-key.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
+    'github-reviewer-input': {
+      kind: 'github-reviewer-input'
+      flow: 'review' | 'chat'
+    }
+  }
+  interface MessageSourceMap {
     'github-reviewer': {
       kind: 'github-reviewer'
       form: 'instructions'
@@ -225,7 +231,7 @@ export class AgentRunner {
       this.deps.logger.debug(`using shared github pr session repo=${pr.base.repo.owner}/${pr.base.repo.name} number=${pr.number} flow=${flow}`)
       agent.followup(createUserMessage({
         content: [{ type: 'text', text: userText }],
-        source: { kind: 'user' },
+        source: { kind: 'github-reviewer-input', flow },
       }))
       await agent.whenIdle()
       // The shared session may accept other input while the MCP host closes or storage flushes.
@@ -275,6 +281,11 @@ export class AgentRunner {
     const selection = await this.resolveModel()
     const agentOptions = { provider: selection.provider, model: selection.model }
     const setup = (agentCtx: Context): void => {
+      agentCtx.on('agent/pre-step', ({ agent, messages }, next) => {
+        if (agent.session.id !== sessionId || !messages.some(message => message.source.kind === 'user')) return next()
+        this.deps.logger.info(`github reviewer ignored direct WebUI follow-up; use /bot in the PR comments repo=${fullName(pr.base.repo)} number=${pr.number}`)
+        return Promise.resolve({ kind: 'reject' as const })
+      })
       // Hide global tools. The scoped GitHub tools and local review controls
       // enforce permissions against the current turn, not the setup phase.
       agentCtx.tools.restrict({ allow: [] })
