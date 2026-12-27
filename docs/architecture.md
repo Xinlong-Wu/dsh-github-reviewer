@@ -35,6 +35,8 @@ agent setup 在未发布的 agent 上下文上注册「评审世界」：一个 
 
 评审 Session 是轨迹和结果查看器，不是交互式评审入口。直接在 DSH WebUI 输入的普通消息会被拒绝，不会调用模型、GitHub 工具或发布评论；需要追问时请在 PR 评论中使用 `/bot ...`，需要重新评审时使用 `/review`。
 
+`/bot` 的回复发布由轮询器在模型回合结束后完成，而不是由模型直接调用写工具：普通 PR 评论会通过 Issues comments API 回复，代码 Review 评论会通过 review-comment replies API 回复。因此 `/bot` 仍然会在 GitHub PR 中产生回复，但不会获得 `reply_review_thread` 或 Review 写入工具。
+
 ## 工具守卫
 
 四个工具（`mcp_github_pull_request_read`、`mcp_github_get_file_contents`、`mcp_github_pull_request_review_write`、`mcp_github_add_comment_to_pending_review`）只注册在 PR agent 的作用域上、绑定该 PR，且该作用域隐藏所有全局工具——其他 agent 永远看不到它们，评审 agent 也永远看不到全局工具：
