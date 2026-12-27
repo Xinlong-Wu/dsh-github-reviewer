@@ -19,7 +19,6 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import type { ResolvedAccountConfig } from './config.ts'
 import type { TokenSource } from './github/auth.ts'
-import type { GitHubClient } from './github/client.ts'
 import { buildGuardedToolDefinitions, ReviewGuardState } from './github/guard.ts'
 import type { ReviewContext } from './github/guard.ts'
 import type { TurnSlot } from './github/guard.ts'
@@ -27,7 +26,7 @@ import { StdioMcpHost } from './github/mcp-host.ts'
 import type { McpHost, RawMcpTool } from './github/mcp-host.ts'
 import type { PullRequest, ReviewInstructions } from './github/model.ts'
 import { fullName } from './github/model.ts'
-import { buildChatSystemPrompt, buildLocalChatPrompt, buildReviewSystemPrompt, buildReviewUserPrompt } from './github/prompts.ts'
+import { buildChatSystemPrompt, buildReviewSystemPrompt, buildReviewUserPrompt } from './github/prompts.ts'
 import type { PollLogger } from './logger.ts'
 import { sessionKeyPrefix } from './session-key.ts'
 
@@ -58,7 +57,6 @@ function reviewerInstructionMessage(instructions: ReviewInstructions) {
 export interface AgentRunnerDeps {
   accountName: string
   account: ResolvedAccountConfig
-  client: Pick<GitHubClient, 'refreshPullRequest' | 'discussion'>
   agents: AgentRegistry
   sessions: SessionStore
   /** Deployment-owned default model selection; every review agent uses it. */
@@ -111,8 +109,6 @@ function summarizeInterval(events: readonly SessionEvent[]): string {
   let started = false
   let text = ''
   for (const event of events) {
-    // whenIdle() also waits for queued WebUI turns. Never post their text to GitHub.
-    if (event.type === 'turn/end') break
     if (event.type === 'turn/start') {
       started = true
       continue
@@ -139,9 +135,8 @@ export class AgentRunner {
   private turnTail: Promise<void> = Promise.resolve()
   private disposed = false
   private disposal: Promise<void> | undefined
-  /** Staged plugin input. Only its own claimed message can activate it on an agent. */
+  /** Mutable per-turn context read by the guarded tools and the prompt section. */
   readonly slot: TurnSlot = {}
-  private pendingMessageId?: string
 
   /**
    * @param deps - runtime dependencies.
@@ -209,8 +204,7 @@ export class AgentRunner {
     const turnSignal = AbortSignal.any([signal, this.abortController.signal])
     // The deadline covers the whole turn, including agent creation and the MCP handshake.
     let agent: AgentHandle['agent'] | undefined
-    const cancelAgent = (): void => { if (this.slot.current === owned && owned) agent?.cancel({ kind: 'user' }) }
-    let owned: TurnSlot['current']
+    const cancelAgent = (): void => { agent?.cancel({ kind: 'user' }) }
     turnSignal.addEventListener('abort', cancelAgent, { once: true })
     const deadline = setTimeout(cancelAgent, this.deps.account.review.timeoutMs)
     deadline.unref()
@@ -221,32 +215,24 @@ export class AgentRunner {
     try {
       const handle = await this.ensureAgent(pr, turnSignal)
       agent = handle.agent
-      turnSignal.throwIfAborted()
+      if (turnSignal.aborted) agent.cancel({ kind: 'user' })
       this.renameSession(agent.session, pr)
       const token = await this.deps.tokenSource.token(turnSignal)
       host = await this.connectHost(token, turnSignal)
-      // inject() targets the next step, not necessarily the next turn. Never
-      // enqueue review instructions into an already running local conversation.
-      if (agent.status !== 'idle') await agent.whenIdle()
-      turnSignal.throwIfAborted()
       firstSeq = agent.session.seq
-      const input = createUserMessage({
-        content: [{ type: 'text', text: userText }],
-        source: { kind: 'user' },
-      })
-      owned = { pr, flow, state, host, signal: turnSignal, review, instructions }
-      this.slot.current = owned
-      this.pendingMessageId = input.id
+      this.slot.current = { pr, flow, state, host, signal: turnSignal, ...review === undefined ? {} : { review }, ...instructions === undefined ? {} : { instructions } }
       if (instructions !== undefined) agent.inject(reviewerInstructionMessage(instructions))
       this.deps.logger.debug(`using shared github pr session repo=${pr.base.repo.owner}/${pr.base.repo.name} number=${pr.number} flow=${flow}`)
-      agent.followup(input)
+      agent.followup(createUserMessage({
+        content: [{ type: 'text', text: userText }],
+        source: { kind: 'user' },
+      }))
       await agent.whenIdle()
       // The shared session may accept other input while the MCP host closes or storage flushes.
       endSeq = agent.session.seq
     } finally {
       clearTimeout(deadline)
       turnSignal.removeEventListener('abort', cancelAgent)
-      this.pendingMessageId = undefined
       this.slot.current = undefined
       if (host !== undefined) await host.close()
     }
@@ -289,7 +275,6 @@ export class AgentRunner {
     const selection = await this.resolveModel()
     const agentOptions = { provider: selection.provider, model: selection.model }
     const setup = (agentCtx: Context): void => {
-      const slot = this.bindTurns(agentCtx, sessionId, pr)
       // Hide global tools. The scoped GitHub tools and local review controls
       // enforce permissions against the current turn, not the setup phase.
       agentCtx.tools.restrict({ allow: [] })
@@ -297,13 +282,12 @@ export class AgentRunner {
         name: 'github-reviewer',
         order: -100,
         complete: true,
-        interpolate: false,
-        text: () => this.currentSystemPrompt(slot),
+        text: () => this.currentSystemPrompt(),
       })
       const definitions = buildGuardedToolDefinitions(
         toolSchemas,
         pr,
-        slot,
+        this.slot,
         {
           maxToolCalls: this.deps.account.review.maxToolCalls,
           toolTimeoutMs: this.deps.account.review.toolTimeoutMs,
@@ -440,75 +424,10 @@ export class AgentRunner {
     )
   }
 
-  /** Bind permissions before prompt assembly, separately for every scoped agent. */
-  private bindTurns(ctx: Context, id: SessionId, pr: PullRequest): TurnSlot {
-    const slot: TurnSlot = {}
-    let local: AbortController | undefined
-    const clear = () => {
-      const turn = slot.current
-      slot.current = undefined
-      if (turn === undefined) return
-      if (turn === this.slot.current) this.slot.current = undefined
-      if (turn.flow === 'local') {
-        local?.abort()
-        void turn.host.close().catch(() => this.deps.logger.warn('github reviewer local MCP cleanup failed'))
-      }
-    }
-    ctx.on('agent/inbox/claimed', ({ agent, message }) => {
-      if (agent.session.id !== id || message.source.kind !== 'user') return
-      clear()
-      if (message.id === this.pendingMessageId) {
-        slot.current = this.slot.current
-        this.pendingMessageId = undefined
-      } else if (!this.disposed) {
-        local = new AbortController()
-        slot.current = this.localTurn(pr, AbortSignal.any([local.signal, this.abortController.signal]))
-      }
-    })
-    ctx.on('session/event', (session, event) => {
-      if (session.id === id && event.type === 'turn/end') clear()
-    })
-    ctx.on('agent/status', ({ agent, status }) => {
-      if (agent.session.id === id && status === 'idle') clear()
-    })
-    return slot
-  }
-
-  /** WebUI reads share a fresh snapshot and lazy MCP connection for this turn only. */
-  private localTurn(pr: PullRequest, signal: AbortSignal): NonNullable<TurnSlot['current']> {
-    const { client, account, tokenSource } = this.deps
-    let fresh: Promise<PullRequest> | undefined
-    let history: Promise<Pick<ReviewContext, 'discussion' | 'resultLimit'>> | undefined
-    let host: Promise<McpHost> | undefined
-    const refresh = (abort: AbortSignal) => fresh ??= client.refreshPullRequest(pr, abort)
-    return {
-      pr, flow: 'local', state: new ReviewGuardState(), signal,
-      localReads: {
-        refresh,
-        history: abort => history ??= refresh(abort).then(async current => ({
-          discussion: await client.discussion(current, abort).snapshot(), resultLimit: account.review.toolResultLimit,
-        })),
-      },
-      host: {
-        listTools: async () => [],
-        call: async (name, args, abort) => {
-          const combined = AbortSignal.any([signal, abort])
-          combined.throwIfAborted()
-          host ??= tokenSource.token(combined).then(token => this.connectHost(token, combined))
-          const connected = await host
-          combined.throwIfAborted()
-          return connected.call(name, args, combined)
-        },
-        close: async () => { if (host) await (await host).close() },
-      },
-    }
-  }
-
   /** The complete system prompt for the turn currently being assembled. */
-  private currentSystemPrompt(slot: TurnSlot): string {
-    const turn = slot.current
+  private currentSystemPrompt(): string {
+    const turn = this.slot.current
     if (turn === undefined) return ''
-    if (turn.flow === 'local') return buildLocalChatPrompt(turn.pr)
     if (turn.flow === 'chat') return buildChatSystemPrompt(turn.pr)
     return buildReviewSystemPrompt(turn.pr, turn.instructions ?? { text: '', source: 'unavailable' })
   }

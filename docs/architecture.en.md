@@ -33,8 +33,6 @@ The agent setup registers the review world on the unpublished agent context: a `
 4. Await `agent.whenIdle()`: the loop drives model steps and tool calls; the guarded tools enforce the review rules on every call.
 5. Flush the session to persistence and mark the PR `reviewed` only when the guarded `submit_pending` call with `event=COMMENT` succeeded.
 
-An ordinary message sent from the PR Session in the WebUI is not a `/bot` command: the runner treats it as a local read-only follow-up, refreshes the PR head, discussion threads, and MCP installation token on demand. It reuses the same Session without reusing the automated review turn's write permissions; `skip_review`, `reply_review_thread`, and every review-write tool are rejected.
-
 ## Tool guards
 
 The four tools (`mcp_github_pull_request_read`, `mcp_github_get_file_contents`, `mcp_github_pull_request_review_write`, `mcp_github_add_comment_to_pending_review`) are registered only on the PR agent's scope, bound to that PR, and the agent scope hides every global tool — other agents never see them, and the review agent never sees global tools:
