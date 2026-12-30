@@ -468,6 +468,56 @@ describe('AccountPoller comment commands', () => {
     expect(lines.some(line => line.includes('github bot chat triggered by comment'))).toBe(true)
   })
 
+  it('loads fresh history per authorized /bot, keeping publication tied to the original PR or thread root', async () => {
+    const c = fakeClient()
+    c.prs = [pr]
+    const { driver } = fakeDriver()
+    const poller = reviewedPoller(c, driver, [])
+    await poller.pollOnce(signal)
+    const snapshot = vi.fn(async () => ({
+      comments: c.issueCommentCalls.map((body, i) => ({ id: 100 + i, author: 'reviewer', body })),
+      reviews: [], threads: [],
+    }))
+    c.discussion = () => ({ snapshot }) as unknown as ReturnType<GitHubClient['discussion']>
+    c.issueComments = [
+      { ...issueComment(1, '/bot unauthorized'), authorAssociation: 'NONE' },
+      issueComment(2, '/bot first'),
+    ]
+    c.reviewComments = [{ ...issueComment(3, '/bot second', new Date(Date.now() + 1000)), path: 'a.ts', inReplyTo: 17 }]
+    await poller.pollOnce(signal)
+    await poller.pollOnce(signal)
+    await poller.dispose()
+    expect(snapshot).toHaveBeenCalledTimes(2)
+    expect(driver.driveChat).toHaveBeenNthCalledWith(1, pr, 'first', signal, {
+      trigger: { kind: 'issue', commentId: 2 }, resultLimit: account.review.toolResultLimit,
+      discussion: { comments: [], reviews: [], threads: [] },
+    })
+    expect(driver.driveChat).toHaveBeenNthCalledWith(2, pr, 'second', signal, {
+      trigger: { kind: 'review', commentId: 3 }, resultLimit: account.review.toolResultLimit,
+      discussion: { comments: [{ id: 100, author: 'reviewer', body: 'The reply.' }], reviews: [], threads: [] },
+    })
+    expect(c.issueCommentCalls).toEqual(['The reply.'])
+    expect(c.reviewReplyCalls).toEqual([{ commentId: 17, body: 'The reply.' }])
+  })
+
+  it('does not answer on incomplete history or consume the command before a successful read', async () => {
+    const c = fakeClient()
+    c.prs = [pr]
+    const { driver } = fakeDriver()
+    const poller = reviewedPoller(c, driver, [])
+    await poller.pollOnce(signal)
+    const original = c.discussion
+    c.discussion = () => ({ snapshot: async () => { throw new Error('incomplete discussion') } }) as unknown as ReturnType<GitHubClient['discussion']>
+    c.issueComments = [issueComment(7, '/bot what changed?')]
+    await poller.pollOnce(signal)
+    expect(driver.driveChat).not.toHaveBeenCalled()
+    expect(c.issueCommentCalls).toEqual([])
+    c.discussion = original
+    await poller.pollOnce(signal)
+    await poller.dispose()
+    expect(c.issueCommentCalls).toEqual(['The reply.'])
+  })
+
   it('does not post an empty bot reply', async () => {
     const c = fakeClient()
     c.prs = [pr]

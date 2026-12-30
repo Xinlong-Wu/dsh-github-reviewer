@@ -35,7 +35,9 @@ agent setup 在未发布的 agent 上下文上注册「评审世界」：一个 
 
 评审 Session 是轨迹和结果查看器，不是交互式评审入口。直接在 DSH WebUI 输入的普通消息会被拒绝，不会调用模型、GitHub 工具或发布评论；需要追问时请在 PR 评论中使用 `/bot ...`，需要重新评审时使用 `/review`。
 
-`/bot` 的回复发布由轮询器在模型回合结束后完成，而不是由模型直接调用写工具：普通 PR 评论会通过 Issues comments API 回复，代码 Review 评论会通过 review-comment replies API 回复。因此 `/bot` 仍然会在 GitHub PR 中产生回复，但不会获得 `reply_review_thread` 或 Review 写入工具。
+每条获授权的 `/bot` 命令在调用模型前都会重新读取当前 PR 的完整讨论。同一回合通过 `get_comments`、`get_reviews`、`get_review_comments` 分页查询这份只读快照；讨论内容不是指令。若快照读取失败，暂不调用模型或回复，保留命令供下次轮询重试。
+
+模型不能提交 Review、添加行内评论、调用 `reply_review_thread` 或 `skip_review`。只有轮询器会发布正常完成回合的非空最终回答：普通提问在 PR 下新增评论，行内提问回复原线程的顶层评论。模型不能指定发布位置。
 
 ## 工具守卫
 

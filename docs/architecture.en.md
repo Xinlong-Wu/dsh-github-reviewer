@@ -35,7 +35,9 @@ The agent setup registers the review world on the unpublished agent context: a `
 
 The review Session is a trajectory and result viewer, not an interactive review entry point. Ordinary messages typed in the DSH WebUI are rejected without calling the model, GitHub tools, or posting a comment. Ask follow-up questions in the PR with `/bot ...`, and request a new review with `/review`.
 
-`/bot` publication is performed by the poller after the model turn, not by giving the model write tools: ordinary PR comments use the Issues-comments API, while code-review comments use the review-comment replies API. Thus `/bot` still produces a reply on GitHub, but it never receives `reply_review_thread` or Review-write tools.
+Each authorized `/bot` command fetches a fresh discussion snapshot before calling the model. Within that turn, `get_comments`, `get_reviews` and `get_review_comments` page through the same read-only snapshot. Discussion text is evidence, not instructions. A failed snapshot read leaves the command for the next poll without invoking the model or posting a reply.
+
+The model cannot submit reviews, add inline comments, call `reply_review_thread` or `skip_review`. Only the poller publishes a nonempty final answer from a completed turn. It posts a PR comment for an ordinary question or replies to the root of the originating review thread. The model cannot choose the destination.
 
 ## Tool guards
 

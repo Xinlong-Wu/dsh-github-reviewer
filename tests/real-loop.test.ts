@@ -378,13 +378,59 @@ describe('AgentRunner against the real harness agent loop', () => {
     }
   })
 
+  it('allows /bot to page through the current sanitized discussion but not to write, skip, or read another PR', async () => {
+    const { ctx, runner, call, dispose } = await composeSpine()
+    const target = { owner: 'owner', repo: 'repo', pullNumber: 42 }
+    const tool = (id: string, name: string, args: object) => () => [
+      ...toolCallChunks(0, id, name, JSON.stringify(args)), ...finish('tool-calls'),
+    ]
+    const read = (id: string, method: string, page = 1, pullNumber = 42) =>
+      tool(id, 'mcp_github_pull_request_read', { ...target, method, page, pullNumber })
+    const seen: GenerateOptions[] = []
+    try {
+      ctx.llm.registerAdapter(['deepseek'], new ScriptedAdapter([
+        read('i', 'get_comments'), read('r', 'get_reviews'), read('t1', 'get_review_comments'), read('t2', 'get_review_comments', 2),
+        read('wrong', 'get_comments', 1, 43), read('bad-page', 'get_reviews', 99),
+        tool('create', 'mcp_github_pull_request_review_write', { ...target, method: 'create' }),
+        tool('inline', 'mcp_github_add_comment_to_pending_review', { ...target, path: 'a.ts', body: 'no' }),
+        tool('reply', 'reply_review_thread', { threadId: 'T', body: 'no' }),
+        tool('skip', 'skip_review', { scope: 'pr', reason: 'no' }),
+        () => [...textChunks(0, 'Final answer.'), ...finish('stop')],
+      ], options => seen.push(options)))
+      const answer = await runner.driveChat(pr, 'What about this thread?', new AbortController().signal, {
+        trigger: { kind: 'review', commentId: 4 }, resultLimit: 600,
+        discussion: {
+          comments: [{ id: 1, author: 'alice', body: 'Public note <!-- hidden -->' }],
+          reviews: [{ id: 2, author: 'bob', body: 'Review summary' }],
+          threads: [{ id: 'T', rootCommentId: 3, path: 'a.ts', line: 1, isResolved: false, isOutdated: true,
+            comments: [{ id: 3, author: 'alice', body: 'A'.repeat(45) }, { id: 4, author: 'bob', body: 'Follow-up question' }] }],
+        },
+      })
+      expect(answer).toBe('Final answer.')
+      const messages = seen.at(-1)!.messages
+      expect(JSON.stringify(messages.filter(m => m.role === 'system'))).toContain('comment id 4')
+      const results = messages.filter(m => m.role === 'tool')
+      expect(results.map(m => !!m.isError)).toEqual([false, false, false, false, true, true, true, true, true, true])
+      const texts = results.map(m => m.content.map(b => b.type === 'text' ? b.text : '').join(''))
+      expect(texts[0]).toContain('Public note')
+      expect(texts[0]).not.toContain('hidden')
+      expect(texts[1]).toContain('Review summary')
+      expect(texts[2]).toContain('"nextPage":2')
+      expect(texts[3]).toContain('Follow-up question')
+      expect(texts[3]).toContain('"isOutdated":true')
+      expect(texts[3]).toContain('"nextPage":null')
+      expect(call).not.toHaveBeenCalled()
+    } finally { await dispose() }
+  })
+
   it('reuses the review session for chat without permitting writes or replaying the previous reply', async () => {
     const { ctx, runner, call, dispose } = await composeSpine()
     try {
       ctx.llm.registerAdapter(['deepseek'], new ScriptedAdapter([
         () => [...textChunks(0, 'Original review.'), ...finish('stop')],
         () => [
-          ...toolCallChunks(0, 'chat-write', 'mcp_github_pull_request_review_write', JSON.stringify({ owner: 'owner', repo: 'repo', pullNumber: 42, method: 'create' })),
+          ...textChunks(0, 'I will check.'),
+          ...toolCallChunks(1, 'chat-write', 'mcp_github_pull_request_review_write', JSON.stringify({ owner: 'owner', repo: 'repo', pullNumber: 42, method: 'create' })),
           ...finish('tool-calls'),
         ],
         () => finish('stop'),
