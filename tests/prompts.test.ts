@@ -18,10 +18,11 @@ const pr: PullRequest = {
 describe('buildReviewSystemPrompt', () => {
   const instructions = { text: 'Check security first.', source: 'owner/repo@main:.github/review_instructions.md' }
 
-  it('carries the trusted instructions and their source', () => {
+  it('directs the model to the separate durable instruction context', () => {
     const prompt = buildReviewSystemPrompt(pr, instructions)
-    expect(prompt).toContain('Check security first.')
-    expect(prompt).toContain('source="owner/repo@main:.github/review_instructions.md"')
+    expect(prompt).toContain('Trusted review instructions are injected as a separate durable context message')
+    expect(prompt).not.toContain('Check security first.')
+    expect(prompt).not.toContain('owner/repo@main:.github/review_instructions.md')
   })
 
   it('names the exact PR, base, and head SHAs', () => {
@@ -34,9 +35,9 @@ describe('buildReviewSystemPrompt', () => {
     expect(prompt).toContain('{"owner":"owner","repo":"repo","pullNumber":42,"method":"create","commitID":"head-sha-123456"}')
   })
 
-  it('substitutes a placeholder when instructions are empty', () => {
+  it('does not duplicate an empty instruction context in the system prompt', () => {
     const prompt = buildReviewSystemPrompt(pr, { text: '  ', source: 'x' })
-    expect(prompt).toContain('(No additional trusted review instructions were provided.)')
+    expect(prompt).not.toContain('No additional trusted review instructions')
   })
 })
 

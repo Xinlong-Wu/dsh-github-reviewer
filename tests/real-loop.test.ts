@@ -4,10 +4,14 @@ import { deriveGroups, visibleSessionIds } from '@deepseek-ai/dsh-client-ui-work
 import { parseReviewerSessionKey } from '../src/session-key.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { ToolCallId, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { ToolCallId, LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { AgentRunner } from '../src/agent-runner.ts'
+import { AccountPoller } from '../src/poller.ts'
+import { GitHubClient } from '../src/github/client.ts'
+import { emptyCursorState } from '../src/github/cursor.ts'
+import { DEFAULT_REVIEW_INSTRUCTIONS } from '../src/default-instructions.ts'
 import type { ResolvedAccountConfig } from '../src/config.ts'
 import type { McpHost, RawMcpTool } from '../src/github/mcp-host.ts'
 import type { PullRequest } from '../src/github/model.ts'
@@ -124,6 +128,96 @@ class ScriptedAdapter extends LlmAdapter {
 }
 
 describe('AgentRunner against the real harness agent loop', () => {
+  it('rejects direct WebUI follow-ups and requires /bot in the PR comments', async () => {
+    const { ctx, runner, dispose } = await composeSpine()
+    const seen: GenerateOptions[] = []
+    try {
+      ctx.llm.registerAdapter(['deepseek'], new ScriptedAdapter([
+        () => [...textChunks(0, 'Reviewed.'), ...finish('stop')],
+      ], options => seen.push(options)))
+      await runner.driveReview(pr, { text: 'Review.', source: 'test' }, new AbortController().signal)
+      const session = ctx.sessions.list()[0]
+      const agent = ctx.agents.get(session.id)!
+      const before = session.seq
+      agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Please inspect the threads.' }] }))
+      await agent.whenIdle()
+
+      expect(seen).toHaveLength(1)
+      const events = await session.readEvents(before)
+      expect(events.find(event => event.type === 'turn/end')?.data.reason.kind).toBe('blocked')
+    } finally { await dispose() }
+  })
+
+  it('records one native instruction injection per review, refreshes its source and never injects into /bot', async () => {
+    const { ctx, runner, dispose } = await composeSpine()
+    const signal = new AbortController().signal
+    const tokenSource = { token: async () => 'test' }
+    const seen: GenerateOptions[] = []
+    const repository = 'owner/repo@main:.github/review_instructions.md'
+    const configured = 'config:github-reviewer.reviewer.review.defaultInstructions'
+    const builtin = 'built-in:default-review-instructions'
+    const cases = [
+      { file: 'Check {{literal}} and ${{ github.sha }}.', fallback: 'unused', source: repository },
+      { file: 'Updated guidelines', fallback: 'unused', source: repository },
+      { file: null, fallback: 'Configured {{example}}', source: configured },
+      { file: ' \n\t', fallback: 'Fallback for empty files', source: configured },
+      { file: null, fallback: '', source: builtin },
+      { file: '', fallback: '', source: builtin },
+    ]
+    const config = { ...account, review: { ...account.review } }
+    let index = 0
+    const refs: string[] = []
+    const client = new GitHubClient('https://api.github.com', tokenSource, async input => {
+      const url = new URL(String(input))
+      const sha = `head-${index}`
+      if (url.pathname === '/repos/owner/repo/pulls') return Response.json([{
+        ...pr, head: { ...pr.head, sha }, base: { ...pr.base, repo: { full_name: 'owner/repo' } },
+      }])
+      if (url.pathname === '/repos/owner/repo/contents/.github/review_instructions.md') {
+        refs.push(url.searchParams.get('ref')!)
+        const { file } = cases[index]
+        return file === null ? new Response('', { status: 404 })
+          : Response.json({ type: 'file', encoding: 'base64', content: Buffer.from(file).toString('base64') })
+      }
+      if (url.pathname === '/graphql') return Response.json({ data: { repository: { pullRequest: {
+        number: pr.number, headRefOid: sha, state: 'OPEN', isDraft: false, repository: { nameWithOwner: 'owner/repo' },
+        reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+      } } } })
+      if (url.pathname.endsWith('/comments') || url.pathname.endsWith('/reviews')) return Response.json([])
+      throw new Error(`Unexpected request: ${url.pathname}`)
+    })
+    let cursor = emptyCursorState()
+    const poller = new AccountPoller({ accountName: config.name, account: config, client, driver: runner, tokenSource,
+      store: { load: async () => cursor, save: async state => { cursor = state } }, logger: silentLogger() })
+    try {
+      const stop = () => [...textChunks(0, 'Done.'), ...finish('stop')]
+      ctx.llm.registerAdapter(['deepseek'], new ScriptedAdapter(Array(cases.length + 1).fill(stop), options => seen.push(options)))
+      for (const c of cases) {
+        config.review.defaultInstructions = c.fallback
+        await poller.pollOnce(signal)
+        expect(seen).toHaveLength(index + 1)
+        const messages = seen[index].messages
+        const injected = messages.filter(m => m.source.kind === 'github-reviewer')
+        expect(injected).toHaveLength(index + 1)
+        const latest = injected.at(-1)!
+        expect(latest.source).toMatchObject({ form: 'instructions', source: c.source })
+        const expected = c.file?.trim() || c.fallback || DEFAULT_REVIEW_INSTRUCTIONS
+        expect(latest.content[0]).toMatchObject({ type: 'text', text: expect.stringContaining(expected) })
+        const ordinary = messages.find(m => m.content.some(block => block.type === 'text' && block.text.includes('<pull_request>')))!
+        expect(JSON.stringify(ordinary.content)).not.toContain(c.source)
+        expect(JSON.stringify(messages)).not.toContain('unused')
+        index++
+      }
+      expect(refs).toEqual(['main', 'main', 'main', 'base-sha', 'main', 'main', 'base-sha', 'main'])
+      await runner.driveChat(pr, 'Explain the result', signal)
+      expect(ctx.sessions.list()).toHaveLength(1)
+      const log = await ctx.sessions.list()[0].readEvents()
+      const records = log.flatMap(e => e.type === 'user/message' && e.data.source.kind === 'github-reviewer' ? [e.data] : [])
+      expect(records.map(m => m.source)).toMatchObject(cases.map(c => ({ kind: 'github-reviewer', form: 'instructions', source: c.source })))
+      expect(records.map(m => m.id)).toEqual(seen.at(-1)!.messages.filter(m => m.source.kind === 'github-reviewer').map(m => m.id))
+    } finally { await poller.dispose(); await dispose() }
+  })
+
   it('registers local tools before the first turn and binds decisions to each review, never chat', async () => {
     const { ctx, runner, call, dispose } = await composeSpine()
     const seen: GenerateOptions[] = []
@@ -202,13 +296,17 @@ describe('AgentRunner against the real harness agent loop', () => {
 
       const outcome = await runner.driveReview(pr, { text: 'Check security first.', source: 'owner/repo@main' }, new AbortController().signal)
 
-      // The complete review system prompt reached the model.
+      // The review policy reached the model as a separate durable context.
       expect(seen).toHaveLength(2)
       const first = seen[0].messages[0]
       expect(first.role).toBe('system')
       const prompt = first.content.filter(block => block.type === 'text').map(block => block.text).join('')
-      expect(prompt).toContain('Check security first.')
       expect(prompt).toContain('Trust boundary')
+      expect(prompt).not.toContain('Check security first.')
+      const instructionMessage = seen[0].messages.find(message => message.source.kind === 'github-reviewer')
+      expect(instructionMessage?.role).toBe('user')
+      expect(instructionMessage?.source).toMatchObject({ kind: 'github-reviewer', form: 'instructions', source: 'owner/repo@main' })
+      expect(instructionMessage?.content[0]).toMatchObject({ type: 'text', text: expect.stringContaining('Check security first.') })
       // The review user prompt was the turn's user message.
       expect(seen[0].messages.some(message => message.role === 'user'
         && message.content.some(block => block.type === 'text' && block.text.includes('<pull_request>')))).toBe(true)
@@ -280,13 +378,59 @@ describe('AgentRunner against the real harness agent loop', () => {
     }
   })
 
+  it('allows /bot to page through the current sanitized discussion but not to write, skip, or read another PR', async () => {
+    const { ctx, runner, call, dispose } = await composeSpine()
+    const target = { owner: 'owner', repo: 'repo', pullNumber: 42 }
+    const tool = (id: string, name: string, args: object) => () => [
+      ...toolCallChunks(0, id, name, JSON.stringify(args)), ...finish('tool-calls'),
+    ]
+    const read = (id: string, method: string, page = 1, pullNumber = 42) =>
+      tool(id, 'mcp_github_pull_request_read', { ...target, method, page, pullNumber })
+    const seen: GenerateOptions[] = []
+    try {
+      ctx.llm.registerAdapter(['deepseek'], new ScriptedAdapter([
+        read('i', 'get_comments'), read('r', 'get_reviews'), read('t1', 'get_review_comments'), read('t2', 'get_review_comments', 2),
+        read('wrong', 'get_comments', 1, 43), read('bad-page', 'get_reviews', 99),
+        tool('create', 'mcp_github_pull_request_review_write', { ...target, method: 'create' }),
+        tool('inline', 'mcp_github_add_comment_to_pending_review', { ...target, path: 'a.ts', body: 'no' }),
+        tool('reply', 'reply_review_thread', { threadId: 'T', body: 'no' }),
+        tool('skip', 'skip_review', { scope: 'pr', reason: 'no' }),
+        () => [...textChunks(0, 'Final answer.'), ...finish('stop')],
+      ], options => seen.push(options)))
+      const answer = await runner.driveChat(pr, 'What about this thread?', new AbortController().signal, {
+        trigger: { kind: 'review', commentId: 4 }, resultLimit: 600,
+        discussion: {
+          comments: [{ id: 1, author: 'alice', body: 'Public note <!-- hidden -->' }],
+          reviews: [{ id: 2, author: 'bob', body: 'Review summary' }],
+          threads: [{ id: 'T', rootCommentId: 3, path: 'a.ts', line: 1, isResolved: false, isOutdated: true,
+            comments: [{ id: 3, author: 'alice', body: 'A'.repeat(45) }, { id: 4, author: 'bob', body: 'Follow-up question' }] }],
+        },
+      })
+      expect(answer).toBe('Final answer.')
+      const messages = seen.at(-1)!.messages
+      expect(JSON.stringify(messages.filter(m => m.role === 'system'))).toContain('comment id 4')
+      const results = messages.filter(m => m.role === 'tool')
+      expect(results.map(m => !!m.isError)).toEqual([false, false, false, false, true, true, true, true, true, true])
+      const texts = results.map(m => m.content.map(b => b.type === 'text' ? b.text : '').join(''))
+      expect(texts[0]).toContain('Public note')
+      expect(texts[0]).not.toContain('hidden')
+      expect(texts[1]).toContain('Review summary')
+      expect(texts[2]).toContain('"nextPage":2')
+      expect(texts[3]).toContain('Follow-up question')
+      expect(texts[3]).toContain('"isOutdated":true')
+      expect(texts[3]).toContain('"nextPage":null')
+      expect(call).not.toHaveBeenCalled()
+    } finally { await dispose() }
+  })
+
   it('reuses the review session for chat without permitting writes or replaying the previous reply', async () => {
     const { ctx, runner, call, dispose } = await composeSpine()
     try {
       ctx.llm.registerAdapter(['deepseek'], new ScriptedAdapter([
         () => [...textChunks(0, 'Original review.'), ...finish('stop')],
         () => [
-          ...toolCallChunks(0, 'chat-write', 'mcp_github_pull_request_review_write', JSON.stringify({ owner: 'owner', repo: 'repo', pullNumber: 42, method: 'create' })),
+          ...textChunks(0, 'I will check.'),
+          ...toolCallChunks(1, 'chat-write', 'mcp_github_pull_request_review_write', JSON.stringify({ owner: 'owner', repo: 'repo', pullNumber: 42, method: 'create' })),
           ...finish('tool-calls'),
         ],
         () => finish('stop'),

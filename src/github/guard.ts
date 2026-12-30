@@ -30,10 +30,16 @@ const ALLOWED_REVIEW_REMOTE_TOOLS = new Set([
 const ALLOWED_REVIEW_READ_METHOD_LIST = ['get', 'get_diff', 'get_files', 'get_status', 'get_check_runs', ...historyMethods]
 const ALLOWED_REVIEW_READ_METHODS = new Set(ALLOWED_REVIEW_READ_METHOD_LIST)
 
-export interface ReviewContext {
-  manual: boolean
+/** Both flows can inspect a snapshot. Only reviews receive write capabilities. */
+export interface DiscussionContext {
   discussion: DiscussionSnapshot
   resultLimit: number
+}
+export interface BotContext extends DiscussionContext {
+  trigger: { kind: 'issue' | 'review'; commentId: number }
+}
+export interface ReviewContext extends DiscussionContext {
+  manual: boolean
   assertHead(signal: AbortSignal): Promise<void>
   reply(threadId: string, body: string, signal: AbortSignal): Promise<void>
 }
@@ -95,6 +101,7 @@ export interface TurnSlot {
     flow: 'review' | 'chat'
     state: ReviewGuardState
     review?: ReviewContext
+    chat?: BotContext
     signal?: AbortSignal
     instructions?: ReviewInstructions
     host: McpHost
@@ -495,9 +502,10 @@ function renderGuardedValue(_args: unknown, value: unknown): Array<{ type: 'text
 }
 
 function readHistory(turn: NonNullable<TurnSlot['current']>, method: HistoryMethod, page: unknown): GuardedToolValue {
-  if (!turn.review || turn.flow !== 'review') throw new Error('History not allowed outside a review')
+  const context = turn.flow === 'chat' ? turn.chat : turn.review
+  if (!context) throw new Error('History not allowed without a current discussion snapshot')
   const entry = turn.state.history.get(method) ?? {
-    pages: discussionPages(turn.review.discussion, method, turn.review.resultLimit), read: new Set<number>(),
+    pages: discussionPages(context.discussion, method, context.resultLimit), read: new Set<number>(),
   }
   const n = page === undefined ? 1 : page
   if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > entry.pages.length) throw new Error('Invalid history page')

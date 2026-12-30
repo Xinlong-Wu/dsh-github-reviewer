@@ -26,7 +26,7 @@ import {
   shouldProcessCursor,
 } from './github/cursor.ts'
 import type { CursorState } from './github/cursor.ts'
-import type { ReviewContext } from './github/guard.ts'
+import type { BotContext, ReviewContext } from './github/guard.ts'
 import { parseReviewerSessionKey } from './session-key.ts'
 import type { ReviewOutcomes } from './repository-catalog-contract.ts'
 import type { PullRequest, ReviewInstructions } from './github/model.ts'
@@ -49,7 +49,7 @@ export interface ReviewDriver {
   /** Drive one review turn; resolves with submission outcome and final text. */
   driveReview(pr: PullRequest, instructions: ReviewInstructions, signal: AbortSignal, context?: ReviewContext): Promise<{ submitted: boolean; text: string; skipped?: { scope: 'current'|'pr'; reason: string }; replies?: number }>
   /** Drive one chat turn; resolves with the reply text. */
-  driveChat(pr: PullRequest, message: string, signal: AbortSignal): Promise<string>
+  driveChat(pr: PullRequest, message: string, signal: AbortSignal, context: BotContext): Promise<string>
   /** Dispose every live PR agent. */
   dispose(): Promise<void>
 }
@@ -251,7 +251,7 @@ export class AccountPoller {
   ): Promise<ReviewInstructions | undefined> {
     try {
       const outcome = await this.deps.client.reviewInstructions(pr, signal)
-      if (outcome.ok && outcome.instructions !== undefined) return outcome.instructions
+      if (outcome.ok && outcome.instructions !== undefined && outcome.instructions.text.trim() !== '') return outcome.instructions
     } catch (error) {
       this.logger.warn(`read github review instructions failed repo=${fullName(pr.base.repo)} number=${pr.number} head=${shortSHA(pr.head.sha)}: ${String(error)}`)
       return undefined
@@ -356,7 +356,8 @@ export class AccountPoller {
         authorAssociation: comment.authorAssociation,
         createdAt: comment.createdAt,
         replyMode: 'review',
-        reviewCommentId: comment.id,
+        // GitHub accepts replies only against the thread's top-level comment.
+        reviewCommentId: comment.inReplyTo > 0 ? comment.inReplyTo : comment.id,
       })
     }
     events.sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime())
@@ -378,10 +379,19 @@ export class AccountPoller {
       if (signal.aborted) return
       const dedupeKey = `${event.replyMode}:${event.id}`
       if (processed.has(dedupeKey)) continue
+      const command = parseCommentCommand(event.body)
+      const allowed = this.isCommandAuthorAllowed(event)
+      // Fetch once per authorized command, including earlier replies in this batch.
+      // Do this before marking it processed: a failed read has no side effects and can retry.
+      const chat: BotContext | undefined = allowed && command.type === 'bot' ? {
+        discussion: await this.deps.client.discussion(pr, signal).snapshot(),
+        resultLimit: this.deps.account.review.toolResultLimit,
+        trigger: { kind: event.replyMode, commentId: event.id },
+      } : undefined
+      if (signal.aborted) return
       recordProcessedComment(state, pr, dedupeKey)
       processed.add(dedupeKey)
-      if (!this.isCommandAuthorAllowed(event)) {
-        const command = parseCommentCommand(event.body)
+      if (!allowed) {
         if (command.type !== 'none') {
           this.logger.debug(
             `ignoring github comment command from unauthorized author repo=${fullName(pr.base.repo)} number=${pr.number}`
@@ -389,7 +399,6 @@ export class AccountPoller {
           )
         }
       } else {
-        const command = parseCommentCommand(event.body)
         switch (command.type) {
           case 'review': {
             this.logger.info(`github re-review triggered by comment repo=${fullName(pr.base.repo)} number=${pr.number} comment_id=${event.id} user=${event.user.login}`)
@@ -401,7 +410,7 @@ export class AccountPoller {
           case 'bot': {
             this.logger.info(`github bot chat triggered by comment repo=${fullName(pr.base.repo)} number=${pr.number} comment_id=${event.id} user=${event.user.login}`)
             try {
-              await this.handleBotChat(pr, command.message, event, signal)
+              if (chat) await this.handleBotChat(pr, command.message, event, signal, chat)
             } catch (error) {
               this.logger.warn(`github bot chat failed repo=${fullName(pr.base.repo)} number=${pr.number} comment_id=${event.id}: ${String(error)}`)
             }
@@ -428,10 +437,10 @@ export class AccountPoller {
   }
 
   /** Answer one `/bot` comment and post the reply back to the right thread. */
-  private async handleBotChat(pr: PullRequest, message: string, event: CommentEvent, signal: AbortSignal): Promise<void> {
+  private async handleBotChat(pr: PullRequest, message: string, event: CommentEvent, signal: AbortSignal, context: BotContext): Promise<void> {
     const sanitizedMessage = sanitizeReviewPromptText(message)
-    const reply = await this.deps.driver.driveChat(pr, sanitizedMessage, signal)
-    if (reply === '' || signal.aborted) return
+    const reply = await this.deps.driver.driveChat(pr, sanitizedMessage, signal, context)
+    if (!reply.trim() || signal.aborted) return
     if (event.replyMode === 'review' && event.reviewCommentId > 0) {
       await this.deps.client.createReviewCommentReply(pr.base.repo, pr.number, event.reviewCommentId, reply, signal)
     } else {

@@ -119,6 +119,7 @@ function makeWorld(): World {
   const resumeOptions: unknown[] = []
   const fake = fakeHandle([])
   const fakeCtx = {
+    on: vi.fn(),
     systemPrompt: { section: (section: World['sections'][number]) => { sections.push(section) } },
     tools: {
       register: (definition: ToolDefinition) => { registeredTools.push(definition); return () => {} },
@@ -390,7 +391,7 @@ describe('AgentRunner setup world', () => {
     await runner.dispose()
   })
 
-  it('switches the section text between the review and chat prompts by turn flow', async () => {
+  it('switches the system section between the review and chat flows', async () => {
     const world = makeWorld()
     const { runner } = makeRunner(world)
     const signal = new AbortController().signal
@@ -410,7 +411,8 @@ describe('AgentRunner setup world', () => {
       instructions: { text: 'Check security first.', source: 'x' },
       host: {} as McpHost,
     }
-    expect(provider()).toContain('Check security first.')
+    expect(provider()).toContain('separate durable context message')
+    expect(provider()).not.toContain('Check security first.')
 
     runner.slot.current = { ...runner.slot.current, flow: 'chat', instructions: undefined }
     expect(provider()).toContain('responding to a comment on GitHub pull request')
@@ -435,6 +437,7 @@ describe('AgentRunner turn outcomes', () => {
     world.fakeHandle.events.push(
       { seq: 1, type: 'turn/start', data: {} },
       { seq: 2, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'Reviewed.' }] } } },
+      { seq: 3, type: 'turn/end', data: { reason: { kind: 'completed' } } },
     )
     world.fakeHandle.resolveTurn()
     const outcome = await promise
@@ -455,6 +458,7 @@ describe('AgentRunner turn outcomes', () => {
     world.fakeHandle.events.push(
       { seq: 1, type: 'turn/start', data: {} },
       { seq: 2, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'The login flow.' }] } } },
+      { seq: 3, type: 'turn/end', data: { reason: { kind: 'completed' } } },
     )
     world.fakeHandle.resolveTurn()
     expect(await promise).toBe('The login flow.')
@@ -475,10 +479,25 @@ describe('AgentRunner turn outcomes', () => {
     })
     const chat = runner.driveChat(pr, 'what changed?', new AbortController().signal)
     await vi.waitFor(() => expect(runner.slot.current).toBeDefined())
-    events.push({ type: 'turn/start' }, message('The login flow.'))
+    events.push({ type: 'turn/start' }, message('The login flow.'), { type: 'turn/end', data: { reason: { kind: 'completed' } } })
     world.fakeHandle.resolveTurn()
     expect(await chat).toBe('The login flow.')
-    expect(world.fakeHandle.agent.session.readEvents).toHaveBeenCalledWith(0, 2)
+    expect(world.fakeHandle.agent.session.readEvents).toHaveBeenCalledWith(0, 3)
+    await runner.dispose()
+  })
+
+  it.each(['aborted', 'error', 'max-tokens'])('withholds /bot text when the turn ends with %s', async kind => {
+    const world = makeWorld()
+    const { runner } = makeRunner(world)
+    const chat = runner.driveChat(pr, 'Read the discussion', new AbortController().signal)
+    await vi.waitFor(() => expect(runner.slot.current).toBeDefined())
+    world.fakeHandle.events.push(
+      { type: 'turn/start' },
+      { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Partial answer' }] } } },
+      { type: 'turn/end', data: { reason: { kind } } },
+    )
+    world.fakeHandle.resolveTurn()
+    expect(await chat).toBe('')
     await runner.dispose()
   })
 

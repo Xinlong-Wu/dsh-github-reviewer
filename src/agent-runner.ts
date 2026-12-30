@@ -20,7 +20,7 @@ import type {} from '@deepseek-ai/dsh-tools'
 import type { ResolvedAccountConfig } from './config.ts'
 import type { TokenSource } from './github/auth.ts'
 import { buildGuardedToolDefinitions, ReviewGuardState } from './github/guard.ts'
-import type { ReviewContext } from './github/guard.ts'
+import type { BotContext, ReviewContext } from './github/guard.ts'
 import type { TurnSlot } from './github/guard.ts'
 import { StdioMcpHost } from './github/mcp-host.ts'
 import type { McpHost, RawMcpTool } from './github/mcp-host.ts'
@@ -29,6 +29,35 @@ import { fullName } from './github/model.ts'
 import { buildChatSystemPrompt, buildReviewSystemPrompt, buildReviewUserPrompt } from './github/prompts.ts'
 import type { PollLogger } from './logger.ts'
 import { sessionKeyPrefix } from './session-key.ts'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'github-reviewer-input': {
+      kind: 'github-reviewer-input'
+      flow: 'review' | 'chat'
+    }
+  }
+  interface MessageSourceMap {
+    'github-reviewer': {
+      kind: 'github-reviewer'
+      form: 'instructions'
+      source: string
+    }
+  }
+}
+
+function reviewerInstructionMessage(instructions: ReviewInstructions) {
+  const source = instructions.source
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;')
+  return createUserMessage({
+    content: [{ type: 'text', text: `<review_instructions source="${source}">\n${instructions.text.trim()}\n</review_instructions>` }],
+    source: { kind: 'github-reviewer', form: 'instructions', source: instructions.source },
+  })
+}
 
 /** Runtime dependencies of one account's agent runner. */
 export interface AgentRunnerDeps {
@@ -81,7 +110,7 @@ export function sessionKey(accountName: string, pr: PullRequest): string {
   return `${sessionKeyPrefix(accountName)}${pr.base.repo.owner}:${pr.base.repo.name}:pr:${pr.number}`
 }
 
-/** Aggregate the last assistant text within one owned interval. */
+/** Only the completed turn's final answer is publishable, never a tool preamble. */
 function summarizeInterval(events: readonly SessionEvent[]): string {
   let started = false
   let text = ''
@@ -91,15 +120,16 @@ function summarizeInterval(events: readonly SessionEvent[]): string {
       continue
     }
     if (!started) continue
+    if (event.type === 'turn/end') return event.data.reason.kind === 'completed' ? text : ''
     if (event.type === 'assistant/message') {
-      const joined = event.data.message.content
+      const { content } = event.data.message
+      text = content.some(block => block.type === 'tool-call') ? '' : content
         .filter(block => block.type === 'text')
         .map(block => block.text)
         .join('')
-      if (joined !== '') text = joined
     }
   }
-  return text
+  return ''
 }
 
 /**
@@ -128,7 +158,7 @@ export class AgentRunner {
    * @returns the submission outcome and the turn's final text.
    */
   async driveReview(pr: PullRequest, instructions: ReviewInstructions, signal: AbortSignal, context?: ReviewContext): Promise<ReviewTurnOutcome> {
-    return this.enqueueTurn(() => this.driveTurn(pr, 'review', buildReviewUserPrompt(pr), instructions, signal, context))
+    return this.enqueueTurn(() => this.driveTurn(pr, buildReviewUserPrompt(pr), signal, { flow: 'review', instructions, review: context }))
   }
 
   /**
@@ -136,10 +166,11 @@ export class AgentRunner {
    * @param pr - the PR under discussion.
    * @param message - sanitized user message.
    * @param signal - cancellation for agent creation and the turn deadline.
+   * @param context - read-only snapshot and the triggering comment, never a review writer.
    * @returns the reply text, or the empty string when nothing was produced.
    */
-  async driveChat(pr: PullRequest, message: string, signal: AbortSignal): Promise<string> {
-    const outcome = await this.enqueueTurn(() => this.driveTurn(pr, 'chat', message, undefined, signal))
+  async driveChat(pr: PullRequest, message: string, signal: AbortSignal, context?: BotContext): Promise<string> {
+    const outcome = await this.enqueueTurn(() => this.driveTurn(pr, message, signal, { flow: 'chat', chat: context }))
     return outcome.text
   }
 
@@ -172,12 +203,11 @@ export class AgentRunner {
   /** One turn: prepare the slot, wake the agent, await quiescence, flush, summarize. */
   private async driveTurn(
     pr: PullRequest,
-    flow: 'review' | 'chat',
     userText: string,
-    instructions: ReviewInstructions | undefined,
     signal: AbortSignal,
-    review?: ReviewContext,
+    input: { flow: 'review'; instructions: ReviewInstructions; review?: ReviewContext } | { flow: 'chat'; chat?: BotContext },
   ): Promise<ReviewTurnOutcome> {
+    const { flow } = input
     const turnSignal = AbortSignal.any([signal, this.abortController.signal])
     // The deadline covers the whole turn, including agent creation and the MCP handshake.
     let agent: AgentHandle['agent'] | undefined
@@ -197,11 +227,12 @@ export class AgentRunner {
       const token = await this.deps.tokenSource.token(turnSignal)
       host = await this.connectHost(token, turnSignal)
       firstSeq = agent.session.seq
-      this.slot.current = { pr, flow, state, host, signal: turnSignal, ...review === undefined ? {} : { review }, ...instructions === undefined ? {} : { instructions } }
+      this.slot.current = { pr, state, host, signal: turnSignal, ...input }
+      if (input.flow === 'review') agent.inject(reviewerInstructionMessage(input.instructions))
       this.deps.logger.debug(`using shared github pr session repo=${pr.base.repo.owner}/${pr.base.repo.name} number=${pr.number} flow=${flow}`)
       agent.followup(createUserMessage({
         content: [{ type: 'text', text: userText }],
-        source: { kind: 'user' },
+        source: { kind: 'github-reviewer-input', flow },
       }))
       await agent.whenIdle()
       // The shared session may accept other input while the MCP host closes or storage flushes.
@@ -251,6 +282,11 @@ export class AgentRunner {
     const selection = await this.resolveModel()
     const agentOptions = { provider: selection.provider, model: selection.model }
     const setup = (agentCtx: Context): void => {
+      agentCtx.on('agent/pre-step', ({ agent, messages }, next) => {
+        if (agent.session.id !== sessionId || !messages.some(message => message.source.kind === 'user')) return next()
+        this.deps.logger.info(`github reviewer ignored direct WebUI follow-up; use /bot in the PR comments repo=${fullName(pr.base.repo)} number=${pr.number}`)
+        return Promise.resolve({ kind: 'reject' as const })
+      })
       // Hide global tools. The scoped GitHub tools and local review controls
       // enforce permissions against the current turn, not the setup phase.
       agentCtx.tools.restrict({ allow: [] })
@@ -258,6 +294,7 @@ export class AgentRunner {
         name: 'github-reviewer',
         order: -100,
         complete: true,
+        interpolate: false,
         text: () => this.currentSystemPrompt(),
       })
       const definitions = buildGuardedToolDefinitions(
@@ -404,7 +441,7 @@ export class AgentRunner {
   private currentSystemPrompt(): string {
     const turn = this.slot.current
     if (turn === undefined) return ''
-    if (turn.flow === 'chat') return buildChatSystemPrompt(turn.pr)
+    if (turn.flow === 'chat') return buildChatSystemPrompt(turn.pr, turn.chat?.trigger)
     return buildReviewSystemPrompt(turn.pr, turn.instructions ?? { text: '', source: 'unavailable' })
   }
 }
