@@ -102,7 +102,7 @@
     "@deepseek-ai/dsh-tools": "0.3.0-rc.5",
     "@deepseek-ai/dsh-typert-protocol": "0.3.0-rc.5",
     "@deepseek-ai/dsh-workspace": "0.3.0-rc.5",
-    "@deepseek-ai/schemastery": "~3.20.1"
+    "@deepseek-ai/schemastery": "~3.21.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-workspace": {
@@ -166,7 +166,7 @@
     "@deepseek-ai/dsh-working-directory": "0.3.0-rc.5",
     "@deepseek-ai/dsh-working-directory-context": "0.3.0-rc.5",
     "@deepseek-ai/dsh-workspace": "0.3.0-rc.5",
-    "@deepseek-ai/schemastery": "~3.20.1",
+    "@deepseek-ai/schemastery": "~3.21.0",
     "@types/node": "^26.2.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
